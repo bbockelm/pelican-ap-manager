@@ -60,12 +60,12 @@ jobs:
           set -euxo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           make build
-          # htcondordb too, for the persistence test. It is a separate project
-          # but a dependency of this module, so its command builds out of the
-          # module graph -- no second checkout. Built here rather than in the
-          # test because the test runs as root and `go build` as root would want
-          # a root-owned module cache.
-          go build -o bin/htcondordb github.com/htcondor/htcondordb/cmd/htcondordb
+          # htcondordb too, for the persistence test: the version this module
+          # requires, built from its own module, as it is released. Built here
+          # rather than in the test because the test runs as root and `go build`
+          # as root would want a root-owned module cache.
+          htcondordb_version=$(go list -m -f '{{.Version}}' github.com/htcondor/htcondordb)
+          GOBIN="$PWD/bin" go install "github.com/htcondor/htcondordb/cmd/htcondordb@${htcondordb_version}"
 
       # The tests that can run as root, named explicitly.
       #
