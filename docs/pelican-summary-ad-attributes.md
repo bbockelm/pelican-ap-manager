@@ -126,18 +126,18 @@ Distribution statistics for transfer rates (bytes/sec) of successful attempts in
 | `ValidationState` | String | Most severe state among the sandbox's checked objects: `not-found`, `denied`, `error`, `pending`, `unknown`, `ok` (most to least severe) |
 | `ValidationObjectsChecked` | Integer | Number of the sandbox's objects with a state |
 | `ValidationCheckedAt` | Integer | Unix time the check behind `ValidationState` started |
-| `ValidationError` | String | `<url>: <detail>` for the object behind `ValidationState`; absent when it is `ok` |
+| `ValidationError` | String | `<url>: <detail>` for the object behind `ValidationState`; absent when it is `ok`. The detail is a fixed description and status code; remote response bodies are not included |
 
 States:
 
 | State | Meaning |
 |-------|---------|
-| `ok` | The object server returned the first byte |
-| `not-found` | The object server returned 404, or the director reported that no origin has the object |
-| `denied` | The object server refused the job's credential, or the credential's issuer or scopes cannot cover the object |
+| `ok` | The origin returned the first byte |
+| `not-found` | The origin returned 404, or the director reported that no origin has the object |
+| `denied` | The origin refused the job's credential, or the credential's issuer or scopes cannot cover the object |
 | `error` | The last check failed transiently (timeout, 5xx, unreachable, other director error); retried |
 | `pending` | Not yet checked (rate limited), or a fresh check is needed |
-| `unknown` | Not decidable: no readable credential, credential expired, or object reads disabled |
+| `unknown` | Not decidable: no readable credential, credential expired, object reads disabled, federation not in `PELICAN_MANAGER_SANDBOX_FEDERATIONS`, no origin accepting direct reads, or a non-https origin |
 
 # PelicanSandboxValidation ClassAd Attributes
 

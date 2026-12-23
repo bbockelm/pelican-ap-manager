@@ -19,13 +19,13 @@ import (
 func fedServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/.well-known/pelican-configuration":
 			_ = json.NewEncoder(w).Encode(map[string]string{"director_endpoint": srv.URL + "/director"})
-		case strings.HasPrefix(r.URL.Path, "/director/"):
+		case strings.HasPrefix(r.URL.Path, "/director/api/v1.0/director/origin/"):
 			w.Header().Set("X-Pelican-Namespace", "namespace=/ns, require-token=false")
-			w.Header().Set("Location", srv.URL+"/origin"+strings.TrimPrefix(r.URL.Path, "/director"))
+			w.Header().Set("Location", srv.URL+"/origin"+strings.TrimPrefix(r.URL.Path, "/director/api/v1.0/director/origin"))
 			w.WriteHeader(http.StatusTemporaryRedirect)
 		case strings.Contains(r.URL.Path, "missing"):
 			w.WriteHeader(http.StatusNotFound)
@@ -42,7 +42,9 @@ func TestSandboxValidationAds(t *testing.T) {
 	srv := fedServer(t)
 	cfg := sandboxcheck.DefaultConfig()
 	cfg.RequestRate = 100
-	checker := sandboxcheck.New(cfg, sandboxcheck.NewProber(srv.URL), nil, nil, CheckerLogger{Log: testLogger()})
+	prober := sandboxcheck.NewProber(srv.URL, nil)
+	prober.Client.Transport = srv.Client().Transport
+	checker := sandboxcheck.New(cfg, prober, nil, nil, CheckerLogger{Log: testLogger()})
 
 	qdate := time.Now().Add(-time.Hour).Unix()
 	snapshot := map[jobqueue.Key]jobqueue.JobInfo{
@@ -108,7 +110,7 @@ func TestSandboxValidationAds(t *testing.T) {
 }
 
 func configForTest(c sandboxcheck.Config) config.SandboxValidation {
-	return config.SandboxValidation{Config: c, OSDFDiscoveryURL: "http://test"}
+	return config.SandboxValidation{Config: c, OSDFDiscoveryURL: "https://test", Federations: []string{"test"}}
 }
 
 func TestSandboxJobs(t *testing.T) {

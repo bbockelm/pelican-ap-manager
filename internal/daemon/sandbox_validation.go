@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/bbockelm/pelican-ap-manager/internal/condor"
@@ -42,7 +43,7 @@ func sandboxSources(sv config.SandboxValidation) (*sandboxcheck.Prober, sandboxc
 	if sv.CredentialDir != "" {
 		creds = sandboxcheck.NewOAuthCredDir(sv.CredentialDir)
 	}
-	return sandboxcheck.NewProber(sv.OSDFDiscoveryURL), creds
+	return sandboxcheck.NewProber(sv.OSDFDiscoveryURL, sv.Federations), creds
 }
 
 // ReconfigureSandbox applies a reloaded sandbox-validation configuration.
@@ -56,7 +57,8 @@ func (s *Service) ReconfigureSandbox(sv config.SandboxValidation) {
 	prev := s.sandboxCfg
 	s.sandboxCfg = sv
 	s.ruleMu.Unlock()
-	if sv.OSDFDiscoveryURL != prev.OSDFDiscoveryURL || sv.CredentialDir != prev.CredentialDir {
+	if sv.OSDFDiscoveryURL != prev.OSDFDiscoveryURL || sv.CredentialDir != prev.CredentialDir ||
+		strings.Join(sv.Federations, ",") != strings.Join(prev.Federations, ",") {
 		checker.SetSources(sandboxSources(sv))
 	}
 	s.logSandboxConfig(sv)
@@ -68,8 +70,8 @@ func (s *Service) logSandboxConfig(sv config.SandboxValidation) {
 	if creds == "" {
 		creds = "none (SEC_CREDENTIAL_DIRECTORY_OAUTH unset; protected namespaces are not checked)"
 	}
-	s.Printf("sandbox validation: mode=%s request_rate=%g/s probe=%v ttl=%s hold_limit=%d osdf_discovery=%s credentials=%s",
-		sv.Mode, sv.RequestRate, sv.Probe, sv.TTL, sv.HoldLimit, sv.OSDFDiscoveryURL, creds)
+	s.Printf("sandbox validation: mode=%s request_rate=%g/s probe=%v ttl=%s hold_limit=%d osdf_discovery=%s federations=%s credentials=%s",
+		sv.Mode, sv.RequestRate, sv.Probe, sv.TTL, sv.HoldLimit, sv.OSDFDiscoveryURL, strings.Join(sv.Federations, ","), creds)
 }
 
 // runSandboxValidation validates idle jobs' inputs every poll interval until

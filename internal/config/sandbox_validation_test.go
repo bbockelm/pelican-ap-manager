@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,9 @@ func TestSandboxValidationDefaults(t *testing.T) {
 	if sv.OSDFDiscoveryURL != "https://osg-htc.org" {
 		t.Errorf("OSDFDiscoveryURL = %q", sv.OSDFDiscoveryURL)
 	}
+	if len(sv.Federations) != 1 || sv.Federations[0] != "osg-htc.org" {
+		t.Errorf("Federations = %v, want [osg-htc.org]", sv.Federations)
+	}
 }
 
 func TestSandboxValidationMacros(t *testing.T) {
@@ -31,7 +35,8 @@ func TestSandboxValidationMacros(t *testing.T) {
 		"PELICAN_MANAGER_SANDBOX_PROBE":        "false",
 		"PELICAN_MANAGER_SANDBOX_CHECK_TTL":    "2m",
 		"PELICAN_MANAGER_SANDBOX_HOLD_LIMIT":   "7",
-		"PELICAN_MANAGER_OSDF_DISCOVERY_URL":   "http://127.0.0.1:8080/",
+		"PELICAN_MANAGER_OSDF_DISCOVERY_URL":   "https://127.0.0.1:8443/",
+		"PELICAN_MANAGER_SANDBOX_FEDERATIONS":  "https://Fed.Example.org:443/, 127.0.0.1:8443 other.example",
 		"SEC_CREDENTIAL_DIRECTORY_OAUTH":       "/var/lib/condor/oauth_credentials",
 	}))
 	if err != nil {
@@ -41,8 +46,11 @@ func TestSandboxValidationMacros(t *testing.T) {
 	if sv.Mode != sandboxcheck.ModeEnforcing || sv.RequestRate != 0.5 || sv.Probe || sv.TTL != 2*time.Minute || sv.HoldLimit != 7 {
 		t.Errorf("parsed = %+v", sv)
 	}
-	if sv.OSDFDiscoveryURL != "http://127.0.0.1:8080" || sv.CredentialDir != "/var/lib/condor/oauth_credentials" {
+	if sv.OSDFDiscoveryURL != "https://127.0.0.1:8443" || sv.CredentialDir != "/var/lib/condor/oauth_credentials" {
 		t.Errorf("parsed = %+v", sv)
+	}
+	if got := strings.Join(sv.Federations, ","); got != "fed.example.org,127.0.0.1:8443,other.example" {
+		t.Errorf("Federations = %q", got)
 	}
 
 	for macro, bad := range map[string]string{

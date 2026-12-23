@@ -16,6 +16,7 @@ const (
 	macroSandboxCheckTTL     = "PELICAN_MANAGER_SANDBOX_CHECK_TTL"
 	macroSandboxHoldLimit    = "PELICAN_MANAGER_SANDBOX_HOLD_LIMIT"
 	macroOSDFDiscoveryURL    = "PELICAN_MANAGER_OSDF_DISCOVERY_URL"
+	macroSandboxFederations  = "PELICAN_MANAGER_SANDBOX_FEDERATIONS"
 	macroCredentialDirectory = "SEC_CREDENTIAL_DIRECTORY_OAUTH"
 )
 
@@ -24,6 +25,9 @@ type SandboxValidation struct {
 	sandboxcheck.Config
 	// OSDFDiscoveryURL is the federation root for osdf:// and stash:// URLs.
 	OSDFDiscoveryURL string
+	// Federations are the discovery hosts the checks may contact, normalized
+	// to host[:port]; the OSDF discovery host when unset.
+	Federations []string
 	// CredentialDir is HTCondor's SEC_CREDENTIAL_DIRECTORY_OAUTH.
 	CredentialDir string
 }
@@ -69,6 +73,18 @@ func loadSandboxValidation(cfg *condorconfig.Config) (SandboxValidation, error) 
 	}
 	if v := firstStringMacro(cfg, macroOSDFDiscoveryURL); v != "" {
 		sv.OSDFDiscoveryURL = strings.TrimSuffix(strings.TrimSpace(v), "/")
+	}
+	if v := firstStringMacro(cfg, macroSandboxFederations); v != "" {
+		for _, f := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+			h := sandboxcheck.NormalizeFederationHost(f)
+			if h == "" {
+				return sv, fmt.Errorf("invalid %s: %q is not a host", macroSandboxFederations, f)
+			}
+			sv.Federations = append(sv.Federations, h)
+		}
+	}
+	if len(sv.Federations) == 0 {
+		sv.Federations = []string{sandboxcheck.NormalizeFederationHost(sv.OSDFDiscoveryURL)}
 	}
 	return sv, nil
 }

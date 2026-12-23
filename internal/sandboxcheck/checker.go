@@ -589,6 +589,12 @@ func (c *Checker) refreshDirector(ctx context.Context, work []jobInput, cfg Conf
 		if ctx.Err() != nil {
 			return
 		}
+		if res, ok := c.prober.precheck(n.in); !ok {
+			now := c.now()
+			c.debugf("director lookup %s skipped: %s", n.in.Key, res.detail)
+			c.dirCache[n.in.Key] = &dirEntry{res: res, at: now, expires: now.Add(cfg.TTL)}
+			continue
+		}
 		if !c.allow() {
 			c.bump(func(s *Stats) { s.RateLimitedTotal++ })
 			continue
@@ -790,6 +796,9 @@ func (c *Checker) evaluate(w jobInput, p authPlan, cfg Config) (iv InputVerdict,
 	case outcomeTransient:
 		iv.State, iv.Detail = StateError, e.res.detail
 		return iv, raw
+	case outcomeUndecidable:
+		iv.State, iv.Detail = StateUnknown, e.res.detail
+		return iv, raw
 	case outcomeNotFound:
 		raw = URLState{State: StateNotFound, Detail: e.res.detail, CheckedAt: e.at}
 		return notFoundVerdict(iv, w, e.at, e.res.detail), raw
@@ -822,6 +831,8 @@ func (c *Checker) evaluate(w jobInput, p authPlan, cfg Config) (iv InputVerdict,
 			default:
 				iv.State, iv.Detail = StateUnknown, pe.res.detail+" for an anonymous read of a public namespace"
 			}
+		case outcomeUndecidable:
+			iv.State, iv.Detail = StateUnknown, pe.res.detail
 		default:
 			iv.State, iv.Detail = StateError, pe.res.detail
 		}
@@ -1000,10 +1011,19 @@ func describeDirector(r directorResult) string {
 	case outcomeRedirect:
 		return fmt.Sprintf("redirect, namespace %s require-token=%v issuers=%v", r.namespace.Namespace, r.namespace.RequireToken, r.namespace.Issuers)
 	case outcomeNotFound:
-		return "not found: " + r.detail
+		return "not found: " + r.detail + withDebug(r.debug)
+	case outcomeUndecidable:
+		return "not checkable: " + r.detail + withDebug(r.debug)
 	default:
-		return "transient: " + r.detail
+		return "transient: " + r.detail + withDebug(r.debug)
 	}
+}
+
+func withDebug(msg string) string {
+	if msg == "" {
+		return ""
+	}
+	return "; director said " + msg
 }
 
 func (c *Checker) bump(f func(*Stats)) {

@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,10 +21,12 @@ import (
 )
 
 // TestSandboxValidationHoldsMissingInput runs pelican-man under a real
-// condor_master against a stand-in federation (discovery, director and object
-// server in one httptest server, reached through
-// PELICAN_MANAGER_OSDF_DISCOVERY_URL). Two idle jobs: one whose osdf:// input
-// does not exist, one whose input does. No startd, so neither can run.
+// condor_master against a stand-in https federation (discovery, director,
+// origin and cache in one httptest server, reached through
+// PELICAN_MANAGER_OSDF_DISCOVERY_URL and trusted through SSL_CERT_FILE). Two
+// idle jobs: one whose osdf:// input does not exist, one whose input exists at
+// the origin. The cache answers 404 for everything. No startd, so neither job
+// can run.
 //
 // Observing mode must report the missing input and leave both jobs idle;
 // after a reconfigure to enforcing mode the job with the missing input is held
@@ -34,16 +37,24 @@ func TestSandboxValidationHoldsMissingInput(t *testing.T) {
 		t.Skip("submits as the invoking user; HTCondor refuses jobs from root")
 	}
 
-	var objectReads atomic.Int64
+	var objectReads, cacheReads atomic.Int64
 	var fed *httptest.Server
-	fed = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fed = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/.well-known/pelican-configuration":
 			_ = json.NewEncoder(w).Encode(map[string]string{"director_endpoint": fed.URL + "/director"})
-		case strings.HasPrefix(r.URL.Path, "/director/"):
+		case strings.HasPrefix(r.URL.Path, "/director/api/v1.0/director/origin/"):
 			w.Header().Set("X-Pelican-Namespace", "namespace=/test, require-token=false")
-			w.Header().Set("Location", fed.URL+"/origin"+strings.TrimPrefix(r.URL.Path, "/director"))
+			w.Header().Set("Location", fed.URL+"/origin"+strings.TrimPrefix(r.URL.Path, "/director/api/v1.0/director/origin")+"?directread")
 			w.WriteHeader(http.StatusTemporaryRedirect)
+		case strings.HasPrefix(r.URL.Path, "/director/"):
+			// Object endpoint or bare path: a cache.
+			w.Header().Set("X-Pelican-Namespace", "namespace=/test, require-token=false")
+			w.Header().Set("Location", fed.URL+"/cache"+strings.TrimPrefix(r.URL.Path, "/director"))
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		case strings.HasPrefix(r.URL.Path, "/cache/"):
+			cacheReads.Add(1)
+			w.WriteHeader(http.StatusNotFound)
 		case strings.HasPrefix(r.URL.Path, "/origin/"):
 			objectReads.Add(1)
 			if strings.HasSuffix(r.URL.Path, "/missing.txt") {
@@ -57,6 +68,12 @@ func TestSandboxValidationHoldsMissingInput(t *testing.T) {
 		}
 	}))
 	t.Cleanup(fed.Close)
+	caFile := filepath.Join(t.TempDir(), "fed-ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: fed.Certificate().Raw}), 0o644); err != nil {
+		t.Fatalf("write CA file: %v", err)
+	}
+	// condor_master passes its environment to pelican-man.
+	t.Setenv("SSL_CERT_FILE", caFile)
 
 	rootDir := t.TempDir()
 	socketDir, err := os.MkdirTemp("/tmp", "pelsbv_")
@@ -134,7 +151,7 @@ func TestSandboxValidationHoldsMissingInput(t *testing.T) {
 		}
 	}
 	if objectReads.Load() == 0 {
-		t.Fatal("the stand-in object server was never read")
+		t.Fatal("the stand-in origin was never read")
 	}
 
 	// --- enforcing: held ----------------------------------------------------
@@ -164,6 +181,9 @@ func TestSandboxValidationHoldsMissingInput(t *testing.T) {
 	}
 	if st, reason := jobStatus(t, ctx, schedd, present); st != 1 {
 		t.Errorf("enforcing mode: present-input job status %d (%s), want idle", st, reason)
+	}
+	if n := cacheReads.Load(); n != 0 {
+		t.Errorf("the stand-in cache was read %d times; only origins may be consulted", n)
 	}
 
 	// The summary ad reports the hold.
