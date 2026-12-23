@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,10 +29,14 @@ import (
 // the origin. The cache answers 404 for everything. No startd, so neither job
 // can run.
 //
-// Observing mode must report the missing input and leave both jobs idle;
+// Observing mode must report the missing input (two 404s at least
+// PELICAN_MANAGER_SANDBOX_CONFIRM_DELAY apart) and leave both jobs idle;
 // after a reconfigure to enforcing mode the job with the missing input is held
 // with a reason naming the URL, and the other stays idle.
 func TestSandboxValidationHoldsMissingInput(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("trusts the stand-in federation through SSL_CERT_FILE, which Go ignores on macOS")
+	}
 	requireCondorMaster(t)
 	if os.Geteuid() == 0 {
 		t.Skip("submits as the invoking user; HTCondor refuses jobs from root")
@@ -44,8 +49,10 @@ func TestSandboxValidationHoldsMissingInput(t *testing.T) {
 		case r.URL.Path == "/.well-known/pelican-configuration":
 			_ = json.NewEncoder(w).Encode(map[string]string{"director_endpoint": fed.URL + "/director"})
 		case strings.HasPrefix(r.URL.Path, "/director/api/v1.0/director/origin/"):
+			origin := fed.URL + "/origin" + strings.TrimPrefix(r.URL.Path, "/director/api/v1.0/director/origin")
 			w.Header().Set("X-Pelican-Namespace", "namespace=/test, require-token=false")
-			w.Header().Set("Location", fed.URL+"/origin"+strings.TrimPrefix(r.URL.Path, "/director/api/v1.0/director/origin")+"?directread")
+			w.Header().Set("Link", "<"+origin+">; rel=\"duplicate\"; pri=1; depth=1")
+			w.Header().Set("Location", origin+"?"+r.URL.RawQuery)
 			w.WriteHeader(http.StatusTemporaryRedirect)
 		case strings.HasPrefix(r.URL.Path, "/director/"):
 			// Object endpoint or bare path: a cache.
@@ -100,7 +107,9 @@ func TestSandboxValidationHoldsMissingInput(t *testing.T) {
 		"PELICAN_MANAGER_SANDBOX_VALIDATION":   "observing",
 		"PELICAN_MANAGER_OSDF_DISCOVERY_URL":   fed.URL,
 		"PELICAN_MANAGER_SANDBOX_REQUEST_RATE": "20",
-		"PELICAN_MANAGER_ADVERTISE_INTERVAL":   "2s",
+		// A missing object is held after two 404s at least this far apart.
+		"PELICAN_MANAGER_SANDBOX_CONFIRM_DELAY": "3s",
+		"PELICAN_MANAGER_ADVERTISE_INTERVAL":    "2s",
 	}
 	if err := writeMiniCondorConfig(configPath, rootDir, socketDir,
 		filepath.Join(rootDir, "pelican_state.json"), filepath.Join(rootDir, "job_mirror.json"), t, overrides); err != nil {
@@ -176,7 +185,7 @@ func TestSandboxValidationHoldsMissingInput(t *testing.T) {
 		dumpLog(t, managerLog)
 		t.Fatalf("enforcing mode: missing-input job status %d, want held", st)
 	}
-	if !strings.Contains(reason, "pelican-man: input osdf:///test/missing.txt does not exist") {
+	if !strings.Contains(reason, "pelican-man: input osdf:///test/missing.txt does not exist (no origin had it at ") || !strings.Contains(reason, " or at ") {
 		t.Errorf("HoldReason = %q", reason)
 	}
 	if st, reason := jobStatus(t, ctx, schedd, present); st != 1 {

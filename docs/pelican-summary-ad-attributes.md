@@ -133,11 +133,11 @@ States:
 | State | Meaning |
 |-------|---------|
 | `ok` | The origin returned the first byte |
-| `not-found` | The origin returned 404, or the director reported that no origin has the object |
-| `denied` | The origin refused the job's credential, or the credential's issuer or scopes cannot cover the object |
+| `not-found` | Every listed origin returned 404 (for a job: confirmed by two observations after its submission) |
+| `denied` | Every listed origin refused the job's only credential, whose issuer or scopes do not cover the object (for a job: confirmed by two observations after its submission) |
 | `error` | The last check failed transiently (timeout, 5xx, unreachable, other director error); retried |
-| `pending` | Not yet checked (rate limited), or a fresh check is needed |
-| `unknown` | Not decidable: no readable credential, credential expired, object reads disabled, federation not in `PELICAN_MANAGER_SANDBOX_FEDERATIONS`, no origin accepting direct reads, or a non-https origin |
+| `pending` | Not yet checked (rate limited), or a not-found or denied observation awaits confirmation |
+| `unknown` | Not decidable: no readable credential, credential expired, origin reads disabled, federation not in `PELICAN_MANAGER_SANDBOX_FEDERATIONS`, no origin accepting direct reads, a non-https origin, an incomplete origin list, the director's own not-found, origins disagreeing, or a refusal that may not concern the credential the plugin presents |
 
 # PelicanSandboxValidation ClassAd Attributes
 
@@ -152,6 +152,7 @@ One ad per schedd summarizing input validation.
 | `ValidationMode` | String | `off`, `observing` or `enforcing` |
 | `ValidationProbe` | Boolean | Whether 1-byte object reads are made |
 | `ValidationRequestRate` | Float | Configured outbound requests per second |
+| `ValidationConfirmDelay` | Integer | Configured seconds between the two observations a hold needs |
 | `ValidationLastCycle` | Integer | Unix time of the last validation cycle |
 | `ValidationJobsEvaluated` | Integer | Idle jobs with Pelican inputs in the last cycle |
 | `ValidationJobsReady` | Integer | Of those, jobs whose every Pelican input is `ok` |
@@ -168,6 +169,6 @@ One ad per schedd summarizing input validation.
 | `ValidationHeldTotal` | Integer | Jobs held since daemon start |
 | `ValidationHoldFailuresTotal` | Integer | Failed hold calls since daemon start |
 | `ValidationDirectorQueriesTotal` | Integer | Director lookups since daemon start |
-| `ValidationProbesTotal` | Integer | 1-byte object reads since daemon start |
+| `ValidationProbesTotal` | Integer | 1-byte origin reads since daemon start |
 | `ValidationRateLimitedTotal` | Integer | Checks deferred by the request rate since daemon start |
 | `ValidationTransientErrorsTotal` | Integer | Checks that ended in a transient failure since daemon start |

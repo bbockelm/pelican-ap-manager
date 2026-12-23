@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -18,8 +17,10 @@ func TestParseInputURL(t *testing.T) {
 	}{
 		{raw: "osdf:///ospool/ap40/data/x", ok: true, key: "osdf:///ospool/ap40/data/x", path: "/ospool/ap40/data/x"},
 		{raw: " osdf://ospool/ap40/data/x ", ok: true, key: "osdf:///ospool/ap40/data/x", path: "/ospool/ap40/data/x"},
-		{raw: "stash:///osgconnect/public/a", ok: true, key: "stash:///osgconnect/public/a", path: "/osgconnect/public/a"},
+		{raw: "stash:///osgconnect/public/a", ok: true, key: "osdf:///osgconnect/public/a", path: "/osgconnect/public/a"},
+		{raw: "STASH://OSGconnect/public/a", ok: true, key: "osdf:///OSGconnect/public/a", path: "/OSGconnect/public/a"},
 		{raw: "pelican://fed.example:8443/ns/a/../b?directread", ok: true, key: "pelican://fed.example:8443/ns/b", path: "/ns/b"},
+		{raw: "PELICAN://Fed.Example:8443/NS/b", ok: true, key: "pelican://fed.example:8443/NS/b", path: "/NS/b"},
 		{raw: "mytoken+osdf:///ns/a", ok: true, key: "osdf:///ns/a", path: "/ns/a", token: "mytoken"},
 		{raw: "a+b+pelican://h/ns/a", ok: true, key: "pelican://h/ns/a", path: "/ns/a", token: "a+b"},
 		{raw: "https://example.com/x", ok: false},
@@ -157,12 +158,18 @@ func TestOAuthCredDir(t *testing.T) {
 }
 
 func TestHoldConstraint(t *testing.T) {
-	got := HoldConstraint([]JobID{{1, 0}, {2, 3}})
-	if got != "JobStatus == 1 && ((ClusterId == 1 && ProcId == 0) || (ClusterId == 2 && ProcId == 3))" {
-		t.Errorf("HoldConstraint = %q", got)
+	got := HoldConstraint([]HoldTarget{
+		{ID: JobID{1, 0}, TransferInput: "osdf:///ns/a"},
+		{ID: JobID{2, 3}, TransferInput: `in.txt, osdf:///ns/"q"\b`, ContainerImage: "osdf:///ns/i.sif"},
+	})
+	want := `JobStatus == 1 && (` +
+		`(ClusterId == 1 && ProcId == 0 && TransferInput =?= "osdf:///ns/a" && (ContainerImage =?= undefined || ContainerImage =?= "")) || ` +
+		`(ClusterId == 2 && ProcId == 3 && TransferInput =?= "in.txt, osdf:///ns/\"q\"\\b" && ContainerImage =?= "osdf:///ns/i.sif"))`
+	if got != want {
+		t.Errorf("HoldConstraint =\n%s\nwant\n%s", got, want)
 	}
-	if !strings.HasPrefix(got, "JobStatus == 1 && ") {
-		t.Error("constraint does not require idle")
+	if q := QuoteClassAdString("a\nb\x01"); q != `"a\012b\001"` {
+		t.Errorf("QuoteClassAdString control characters = %s", q)
 	}
 }
 

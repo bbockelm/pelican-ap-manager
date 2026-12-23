@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,17 +26,18 @@ const (
 	// outcomeTransient: no conclusion (timeout, 5xx, DNS, TLS, unexpected
 	// status). Never a reason to hold; retried soon.
 	outcomeTransient outcome = iota
-	// outcomeRedirect: the director named an origin for the object.
+	// outcomeRedirect: the director named the origins for the object.
 	outcomeRedirect
-	// outcomeOK: the origin returned data.
+	// outcomeOK: an origin returned data.
 	outcomeOK
-	// outcomeNotFound: a definitive 404 for the object.
+	// outcomeNotFound: an origin (or, for a round, every origin) answered 404.
 	outcomeNotFound
-	// outcomeDenied: the origin refused the credential (401/403).
+	// outcomeDenied: an origin (or every origin) refused the credential.
 	outcomeDenied
 	// outcomeUndecidable: the object cannot be checked from here (federation
-	// not allowed, no origin accepting direct reads, non-https origin). Never
-	// a reason to hold; rechecked after the TTL.
+	// not allowed, no origin accepting direct reads, non-https origin, a
+	// director verdict not confirmed at an origin). Never a reason to hold;
+	// rechecked after the TTL.
 	outcomeUndecidable
 )
 
@@ -42,10 +45,15 @@ const (
 type directorResult struct {
 	outcome   outcome
 	namespace NamespaceInfo
-	location  string // redirect target; never logged in full
+	// origins are the https origin URLs to read, the redirect target first.
+	origins []string
+	// complete is set when origins is every origin the director knows for
+	// the namespace: it sent a Link header listing fewer than its limit, all
+	// https. Only then can "every origin" mean every origin.
+	complete bool
 	// detail is a fixed description plus status code, safe to advertise.
 	detail string
-	// debug carries the director's own message, for the debug log only.
+	// debug carries server-supplied text, for the debug log only.
 	debug string
 }
 
@@ -53,14 +61,20 @@ type directorResult struct {
 type probeResult struct {
 	outcome outcome
 	status  int
-	detail  string
+	// detail is fixed text; debug may name the origin and the error.
+	detail string
+	debug  string
 }
 
-// directorNotFoundMarker is the director's message when every origin it asked
-// reported the object absent (its objectNotFoundErr). Other 404s from the
-// director -- no origin advertising the namespace -- say nothing about the
-// object and are transient here.
+// directorNotFoundMarker is the director's message when every origin it
+// asked reported the object absent. It comes from stat timeouts that are not
+// counted, from a per-origin negative cache, and from origins that do not
+// serve direct reads, so it is never taken as a verdict.
 const directorNotFoundMarker = "No sources reported possession of the object"
+
+// maxOrigins is the most servers the director lists in a redirect
+// (serverResLimit). A list this long may be truncated.
+const maxOrigins = 6
 
 // directorOriginPath is the director endpoint that redirects to an origin.
 // The bare object path would redirect to a cache, whose 404 is not
@@ -70,8 +84,10 @@ const directorOriginPath = "/api/v1.0/director/origin"
 // directReadQuery restricts the director to origins whose server and
 // namespace both advertise the DirectReads capability; with none it answers
 // 405. Only such origins serve end clients, so their 401/403 is about the
-// credential.
-const directReadQuery = "directread"
+// credential. skipstat stops the director from consulting origins (and its
+// cache of their answers) before redirecting, so it lists every origin of the
+// namespace and never answers 404 for the object itself.
+const directReadQuery = "directread&skipstat"
 
 // Prober talks to Pelican directors and origins with plain net/http. It
 // contacts only federations whose discovery host is allowed, and only over
@@ -187,7 +203,7 @@ func (p *Prober) directorFor(ctx context.Context, root string, now time.Time) (s
 	req.Header.Set("User-Agent", p.UserAgent)
 	resp, err := p.Client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("federation discovery failed: %w", err)
+		return "", &discoveryError{msg: "federation discovery failed (unreachable or timed out)", debug: unwrapURLError(err).Error()}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -206,6 +222,11 @@ func (p *Prober) directorFor(ctx context.Context, root string, now time.Time) (s
 	u.RawQuery, u.Fragment = "", ""
 	endpoint := u.String()
 	p.mu.Lock()
+	for k, e := range p.discovery {
+		if !now.Before(e.expires) {
+			delete(p.discovery, k)
+		}
+	}
 	p.discovery[root] = discoveryEntry{endpoint: endpoint, expires: now.Add(p.DiscoveryTTL)}
 	p.mu.Unlock()
 	return endpoint, nil
@@ -222,7 +243,12 @@ func (p *Prober) lookup(ctx context.Context, in InputURL, now time.Time) directo
 	}
 	director, err := p.directorFor(ctx, root, now)
 	if err != nil {
-		return directorResult{outcome: outcomeTransient, detail: err.Error()}
+		res := directorResult{outcome: outcomeTransient, detail: err.Error()}
+		var de *discoveryError
+		if errors.As(err, &de) {
+			res.detail, res.debug = de.msg, de.debug
+		}
+		return res
 	}
 	target, err := url.Parse(director)
 	if err != nil {
@@ -238,7 +264,7 @@ func (p *Prober) lookup(ctx context.Context, in InputURL, now time.Time) directo
 	req.Header.Set("User-Agent", p.UserAgent)
 	resp, err := p.Client.Do(req)
 	if err != nil {
-		return directorResult{outcome: outcomeTransient, detail: fmt.Sprintf("director %s unreachable: %v", target.Host, unwrapURLError(err))}
+		return directorResult{outcome: outcomeTransient, detail: "director unreachable or timed out", debug: fmt.Sprintf("director %s: %v", target.Host, unwrapURLError(err))}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -250,7 +276,7 @@ func (p *Prober) lookup(ctx context.Context, in InputURL, now time.Time) directo
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
 		if strings.Contains(directorMessage(body), directorNotFoundMarker) {
-			return directorResult{outcome: outcomeNotFound, detail: "director: no origin has the object (404)", debug: debug}
+			return directorResult{outcome: outcomeUndecidable, detail: "the director reported that no origin has the object (not confirmed at an origin)", debug: debug}
 		}
 		return directorResult{outcome: outcomeTransient, detail: "director returned 404 without an object verdict", debug: debug}
 	case resp.StatusCode == http.StatusMethodNotAllowed:
@@ -274,7 +300,8 @@ func (p *Prober) lookup(ctx context.Context, in InputURL, now time.Time) directo
 		if !ok {
 			return directorResult{outcome: outcomeTransient, detail: "director response has no X-Pelican-Namespace"}
 		}
-		return directorResult{outcome: outcomeRedirect, namespace: ns, location: locURL.String()}
+		origins, complete := originList(locURL, resp.Header.Values("Link"))
+		return directorResult{outcome: outcomeRedirect, namespace: ns, origins: origins, complete: complete}
 	default:
 		return directorResult{outcome: outcomeTransient, detail: fmt.Sprintf("director returned %d", resp.StatusCode), debug: debug}
 	}
@@ -287,7 +314,7 @@ func (p *Prober) lookup(ctx context.Context, in InputURL, now time.Time) directo
 func (p *Prober) probe(ctx context.Context, location, token string) probeResult {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
-		return probeResult{outcome: outcomeTransient, detail: "unusable origin URL"}
+		return probeResult{outcome: outcomeTransient, detail: "unusable origin URL", debug: err.Error()}
 	}
 	if req.URL.Scheme != "https" {
 		return probeResult{outcome: outcomeUndecidable, detail: "origin is not https"}
@@ -299,7 +326,7 @@ func (p *Prober) probe(ctx context.Context, location, token string) probeResult 
 	}
 	resp, err := p.Client.Do(req)
 	if err != nil {
-		return probeResult{outcome: outcomeTransient, detail: fmt.Sprintf("origin %s unreachable: %v", req.URL.Host, unwrapURLError(err))}
+		return probeResult{outcome: outcomeTransient, detail: "origin unreachable or timed out", debug: unwrapURLError(err).Error()}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
@@ -310,15 +337,82 @@ func (p *Prober) probe(ctx context.Context, location, token string) probeResult 
 		res.outcome = outcomeOK
 	case http.StatusNotFound:
 		res.outcome = outcomeNotFound
-		res.detail = fmt.Sprintf("origin %s returned 404", req.URL.Host)
+		res.detail = "origin returned 404"
 	case http.StatusUnauthorized, http.StatusForbidden:
 		res.outcome = outcomeDenied
-		res.detail = fmt.Sprintf("origin %s returned %d", req.URL.Host, resp.StatusCode)
+		res.detail = fmt.Sprintf("origin returned %d", resp.StatusCode)
 	default:
 		res.outcome = outcomeTransient
-		res.detail = fmt.Sprintf("origin %s returned %d", req.URL.Host, resp.StatusCode)
+		res.detail = fmt.Sprintf("origin returned %d", resp.StatusCode)
 	}
 	return res
+}
+
+// discoveryError is a discovery failure with fixed text and a debug detail.
+type discoveryError struct{ msg, debug string }
+
+func (e *discoveryError) Error() string { return e.msg }
+
+// originList builds the origins to read from the redirect target and the
+// director's Link header (RFC 6249 duplicates, ordered by pri). Each origin
+// gets the redirect's query, so it sees the same request the target does.
+func originList(loc *url.URL, links []string) ([]string, bool) {
+	type link struct {
+		u   *url.URL
+		pri int
+	}
+	var entries []link
+	for _, line := range links {
+		for _, part := range strings.Split(line, ",") {
+			part = strings.TrimSpace(part)
+			start, end := strings.Index(part, "<"), strings.Index(part, ">")
+			if start != 0 || end < 0 {
+				continue
+			}
+			u, err := url.Parse(part[1:end])
+			if err != nil {
+				continue
+			}
+			pri := 1 << 30
+			for _, param := range strings.Split(part[end+1:], ";") {
+				if v, ok := strings.CutPrefix(strings.TrimSpace(param), "pri="); ok {
+					if n, err := strconv.Atoi(v); err == nil {
+						pri = n
+					}
+				}
+			}
+			entries = append(entries, link{u: u, pri: pri})
+		}
+	}
+	sort.SliceStable(entries, func(a, b int) bool { return entries[a].pri < entries[b].pri })
+
+	complete := len(entries) > 0 && len(entries) < maxOrigins
+	same := func(a, b *url.URL) bool {
+		return strings.EqualFold(a.Host, b.Host) && a.EscapedPath() == b.EscapedPath()
+	}
+	origins := []string{loc.String()}
+	listed := false
+	for _, e := range entries {
+		if same(e.u, loc) {
+			listed = true
+			continue
+		}
+		if e.u.Scheme != "https" {
+			complete = false
+			continue
+		}
+		u := *e.u
+		u.RawQuery = loc.RawQuery
+		origins = append(origins, u.String())
+	}
+	if !listed {
+		complete = false
+	}
+	if len(origins) > maxOrigins {
+		origins = origins[:maxOrigins]
+		complete = false
+	}
+	return origins, complete
 }
 
 // unwrapURLError drops the request URL from a client error; the error itself

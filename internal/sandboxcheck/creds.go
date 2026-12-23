@@ -112,24 +112,3 @@ func ParseServices(raw string) []string {
 	sort.Strings(out)
 	return out
 }
-
-// selectCredentials narrows a job's credentials to those the plugin would try
-// for a URL. A URL naming a token ("name+osdf://") uses that credential when
-// the job has it; otherwise, as the plugin does, every credential is a
-// candidate.
-func selectCredentials(all []Credential, tokenName string) []Credential {
-	if tokenName == "" {
-		return all
-	}
-	want := map[string]bool{
-		tokenName:                               true,
-		strings.ReplaceAll(tokenName, ".", "_"): true,
-		strings.ReplaceAll(tokenName, "*", "_"): true,
-	}
-	for _, c := range all {
-		if want[c.Service] {
-			return []Credential{c}
-		}
-	}
-	return all
-}

@@ -24,8 +24,10 @@ func fedServer(t *testing.T) *httptest.Server {
 		case r.URL.Path == "/.well-known/pelican-configuration":
 			_ = json.NewEncoder(w).Encode(map[string]string{"director_endpoint": srv.URL + "/director"})
 		case strings.HasPrefix(r.URL.Path, "/director/api/v1.0/director/origin/"):
+			origin := srv.URL + "/origin" + strings.TrimPrefix(r.URL.Path, "/director/api/v1.0/director/origin")
 			w.Header().Set("X-Pelican-Namespace", "namespace=/ns, require-token=false")
-			w.Header().Set("Location", srv.URL+"/origin"+strings.TrimPrefix(r.URL.Path, "/director/api/v1.0/director/origin"))
+			w.Header().Set("Link", "<"+origin+">; rel=\"duplicate\"; pri=1; depth=1")
+			w.Header().Set("Location", origin+"?directread&skipstat")
 			w.WriteHeader(http.StatusTemporaryRedirect)
 		case strings.Contains(r.URL.Path, "missing"):
 			w.WriteHeader(http.StatusNotFound)
@@ -42,6 +44,7 @@ func TestSandboxValidationAds(t *testing.T) {
 	srv := fedServer(t)
 	cfg := sandboxcheck.DefaultConfig()
 	cfg.RequestRate = 100
+	cfg.ConfirmDelay = time.Second
 	prober := sandboxcheck.NewProber(srv.URL, nil)
 	prober.Client.Transport = srv.Client().Transport
 	checker := sandboxcheck.New(cfg, prober, nil, nil, CheckerLogger{Log: testLogger()})
@@ -52,6 +55,9 @@ func TestSandboxValidationAds(t *testing.T) {
 		{ClusterID: 2, ProcID: 0}: {Owner: "alice", JobStatus: 1, QDate: qdate, TransferInput: "osdf:///ns/present"},
 		{ClusterID: 3, ProcID: 0}: {Owner: "alice", JobStatus: 2, QDate: qdate, TransferInput: "osdf:///ns/other"},
 	}
+	checker.Cycle(context.Background(), sandboxJobs(snapshot))
+	// A not-found needs a second observation ConfirmDelay later.
+	time.Sleep(1100 * time.Millisecond)
 	checker.Cycle(context.Background(), sandboxJobs(snapshot))
 
 	svc := &Service{logger: testLogger(), scheddName: "ap.example", adSequence: map[string]int{}}
@@ -72,7 +78,8 @@ func TestSandboxValidationAds(t *testing.T) {
 		"ValidationInputsOK":          2,
 		"ValidationInputsNotFound":    1,
 		"ValidationHeldTotal":         int64(0),
-		"ValidationProbesTotal":       int64(2),
+		"ValidationProbesTotal":       int64(3),
+		"ValidationConfirmDelay":      int64(1),
 	}
 	for k, v := range want {
 		if ad[k] != v {

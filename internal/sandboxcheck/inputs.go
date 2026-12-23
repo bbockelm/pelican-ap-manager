@@ -12,7 +12,8 @@ type InputURL struct {
 	// Raw is the entry as it appears in the job ad.
 	Raw string
 	// Key identifies the object: scheme://host/path with the token prefix and
-	// the query removed. Verdicts are indexed by it.
+	// the query removed, stash:// written osdf:// and the host lowercased.
+	// Verdicts and caches are indexed by it.
 	Key string
 	// Scheme is osdf, stash or pelican.
 	Scheme string
@@ -54,20 +55,27 @@ func ParseInputURL(raw string) (InputURL, bool) {
 	host := u.Host
 	objPath := u.Path
 	if scheme != "pelican" {
-		// osdf://foo/bar and osdf:///foo/bar name the same object.
+		// osdf://foo/bar and osdf:///foo/bar name the same object; "foo" is a
+		// path component and keeps its case.
 		objPath = "/" + host + "/" + strings.TrimPrefix(objPath, "/")
 		host = ""
 	} else if host == "" {
 		return InputURL{}, false
 	}
+	host = strings.ToLower(host)
 	objPath = path.Clean("/" + strings.TrimPrefix(objPath, "/"))
 	if objPath == "/" {
 		return InputURL{}, false
 	}
 
+	keyScheme := scheme
+	if scheme == "stash" {
+		// Both name the OSDF federation.
+		keyScheme = "osdf"
+	}
 	return InputURL{
 		Raw:       raw,
-		Key:       scheme + "://" + host + objPath,
+		Key:       keyScheme + "://" + host + objPath,
 		Scheme:    scheme,
 		Host:      host,
 		Path:      objPath,

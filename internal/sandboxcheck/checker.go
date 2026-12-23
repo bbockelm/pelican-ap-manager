@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -21,8 +22,12 @@ const HoldReasonPrefix = "pelican-man:"
 const jobStatusIdle = 1
 
 // expirySlack: a credential expiring within this long is not presented in a
-// probe, because a refusal could then be the expiry rather than the scopes.
+// read, because a refusal could then be the expiry rather than the scopes.
 const expirySlack = time.Minute
+
+// maxStreak bounds the observation times kept per (URL, credential). Dropping
+// the oldest only makes a confirmation later.
+const maxStreak = 16
 
 // JobID names a job in the queue.
 type JobID struct {
@@ -63,6 +68,11 @@ func (j Job) inputs() []InputURL {
 	return ins
 }
 
+// signature identifies the inputs a verdict was made for.
+func (j Job) signature() string {
+	return j.TransferInput + "\x00" + j.ContainerImage
+}
+
 // State is the validation state of one input.
 type State string
 
@@ -70,17 +80,16 @@ const (
 	// StateOK: the object exists and the job's credential (if one is needed)
 	// read it.
 	StateOK State = "ok"
-	// StateNotFound: a definitive 404 for the object.
+	// StateNotFound: every origin answered 404, confirmed.
 	StateNotFound State = "not-found"
-	// StateDenied: the job's credentials cannot read the object.
+	// StateDenied: every origin refused the job's credential, confirmed.
 	StateDenied State = "denied"
 	// StateError: the last check failed transiently; it is retried.
 	StateError State = "error"
-	// StatePending: not checked yet, or a fresh check is needed for this job
-	// and has not run (rate limited).
+	// StatePending: not checked yet, or a negative observation awaits
+	// confirmation.
 	StatePending State = "pending"
-	// StateUnknown: the checker cannot decide (no readable credential,
-	// probing disabled or credential expired, unparsable token).
+	// StateUnknown: the checker cannot decide.
 	StateUnknown State = "unknown"
 )
 
@@ -120,10 +129,15 @@ type InputVerdict struct {
 	// URL is the input's Key (no token prefix, no query).
 	URL   string
 	State State
-	// Detail explains a non-OK state. It never contains credential contents.
+	// Detail explains a non-OK state in fixed text. It never contains
+	// credential contents or text from a server.
 	Detail string
-	// CheckedAt is when the deciding observation started (zero if none).
+	// CheckedAt is when the deciding observation started (zero if none). For
+	// a not-found or denied verdict, the first of the two observations.
 	CheckedAt time.Time
+	// ConfirmedAt is when the confirming observation started (not-found and
+	// denied only).
+	ConfirmedAt time.Time
 	// Holdable is set when this input justifies holding the job.
 	Holdable bool
 }
@@ -141,8 +155,8 @@ type JobVerdict struct {
 
 // URLState is the most severe state seen for an object URL in the last cycle,
 // across every job and credential that references it. Unlike a job's verdict
-// it ignores the submission-time rule: a missing object reads not-found here
-// even for jobs submitted after the observation.
+// it ignores the submission-time and confirmation rules: an object every
+// origin reported missing reads not-found here at once.
 type URLState struct {
 	State     State
 	Detail    string
@@ -165,16 +179,20 @@ type Logger interface {
 // Config tunes a Checker.
 type Config struct {
 	Mode Mode
-	// RequestRate bounds outbound requests (director lookups and probes), per
-	// second, across all jobs. Zero sends none.
+	// RequestRate bounds outbound requests (director lookups and origin
+	// reads), per second, across all jobs. Zero or less sends none.
 	RequestRate float64
-	// Probe enables the 1-byte read through the director's redirect.
+	// Probe enables the 1-byte reads from origins. Without them nothing is
+	// held.
 	Probe bool
-	// TTL is how long a conclusive result is reused.
+	// TTL is how long a result is reused.
 	TTL time.Duration
 	// RetryAfter is how long a transient failure is remembered before the
 	// check is repeated.
 	RetryAfter time.Duration
+	// ConfirmDelay is the least time between the two consistent observations
+	// a hold needs.
+	ConfirmDelay time.Duration
 	// HoldLimit caps the jobs held per cycle.
 	HoldLimit int
 }
@@ -182,20 +200,22 @@ type Config struct {
 // DefaultConfig is the configuration's defaults.
 func DefaultConfig() Config {
 	return Config{
-		Mode:        ModeObserving,
-		RequestRate: 1,
-		Probe:       true,
-		TTL:         10 * time.Minute,
-		RetryAfter:  time.Minute,
-		HoldLimit:   100,
+		Mode:         ModeObserving,
+		RequestRate:  1,
+		Probe:        true,
+		TTL:          10 * time.Minute,
+		RetryAfter:   time.Minute,
+		ConfirmDelay: 5 * time.Minute,
+		HoldLimit:    100,
 	}
 }
 
-// burstFor sizes the token bucket: ten seconds of requests, at least one.
+// burstFor sizes the token bucket: ten seconds of requests, and at least one
+// read of every origin the director can list, so a full round can start.
 func burstFor(r float64) int {
 	b := int(r * 10)
-	if b < 1 {
-		b = 1
+	if b < maxOrigins {
+		b = maxOrigins
 	}
 	return b
 }
@@ -223,28 +243,33 @@ type Stats struct {
 	TransientTotal       int64
 }
 
-// Checker validates job inputs. Cycle runs the checks; the query methods are
-// safe to call concurrently with it.
+// Checker validates job inputs. Cycle runs the checks; the query methods and
+// SetConfig/SetSources are safe to call concurrently with it and do not wait
+// for it.
 type Checker struct {
-	cycleMu sync.Mutex // serializes Cycle; guards the caches below
+	cycleMu sync.Mutex // serializes Cycle; guards the fields below
 
-	prober *Prober
-	creds  CredentialSource
+	prober   *Prober
+	creds    CredentialSource
+	srcGen   uint64
+	dirCache map[string]*dirEntry
+	rounds   map[probeKey]*roundEntry
+
 	holder Holder
 	log    Logger
 	now    func() time.Time
 
-	dirCache   map[string]*dirEntry
-	probeCache map[probeKey]*probeEntry
-
-	mu        sync.Mutex // guards the fields below
-	cfg       Config
-	limiter   *rate.Limiter
-	verdicts  map[JobID]JobVerdict
-	byURL     map[string]URLState
-	held      map[JobID]bool
-	announced map[JobID]string
-	stats     Stats
+	mu         sync.Mutex // guards the fields below
+	nextProber *Prober
+	nextCreds  CredentialSource
+	nextGen    uint64
+	cfg        Config
+	limiter    *rate.Limiter
+	verdicts   map[JobID]JobVerdict
+	byURL      map[string]URLState
+	held       map[JobID]string // job -> signature of the inputs it was held for
+	announced  map[JobID]string
+	stats      Stats
 }
 
 type dirEntry struct {
@@ -258,10 +283,15 @@ type probeKey struct {
 	credID string
 }
 
-type probeEntry struct {
-	res     probeResult
+// roundEntry is the latest round of origin reads for one (URL, credential).
+type roundEntry struct {
+	outcome outcome
+	detail  string
 	at      time.Time
-	expires time.Time
+	// streak holds the start times of the consecutive rounds that ended in
+	// this same not-found or denied outcome, oldest first.
+	streak  []time.Time
+	nextDue time.Time
 }
 
 // New builds a Checker. creds may be nil (protected namespaces are then
@@ -270,16 +300,18 @@ func New(cfg Config, prober *Prober, creds CredentialSource, holder Holder, log 
 	c := &Checker{
 		prober:     prober,
 		creds:      creds,
+		nextProber: prober,
+		nextCreds:  creds,
 		holder:     holder,
 		log:        log,
 		now:        time.Now,
 		limiter:    rate.NewLimiter(rate.Limit(cfg.RequestRate), burstFor(cfg.RequestRate)),
 		dirCache:   map[string]*dirEntry{},
-		probeCache: map[probeKey]*probeEntry{},
+		rounds:     map[probeKey]*roundEntry{},
 		cfg:        cfg,
 		verdicts:   map[JobID]JobVerdict{},
 		byURL:      map[string]URLState{},
-		held:       map[JobID]bool{},
+		held:       map[JobID]string{},
 		announced:  map[JobID]string{},
 	}
 	c.stats.Mode = cfg.Mode
@@ -302,23 +334,40 @@ func (c *Checker) SetConfig(cfg Config) {
 }
 
 // SetSources replaces the prober and credential source, for a
-// reconfiguration that changes the discovery URL or credential directory.
-// Caches are dropped, since they were filled through the old sources.
+// reconfiguration that changes the discovery URL, federations or credential
+// directory. It returns at once; the next cycle starts with the new sources
+// and empty caches, since the old ones were filled through the old sources.
 func (c *Checker) SetSources(prober *Prober, creds CredentialSource) {
-	c.cycleMu.Lock()
-	defer c.cycleMu.Unlock()
-	c.prober = prober
-	c.creds = creds
-	c.dirCache = map[string]*dirEntry{}
-	c.probeCache = map[probeKey]*probeEntry{}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.nextProber = prober
+	c.nextCreds = creds
+	c.nextGen++
 }
 
-// allow takes one request from the token bucket.
-func (c *Checker) allow() bool {
+// pickUpSources installs sources set since the last cycle. Caller holds
+// cycleMu.
+func (c *Checker) pickUpSources() {
 	c.mu.Lock()
-	l := c.limiter
+	prober, creds, gen := c.nextProber, c.nextCreds, c.nextGen
 	c.mu.Unlock()
-	return l.Allow()
+	if gen == c.srcGen {
+		return
+	}
+	c.prober, c.creds, c.srcGen = prober, creds, gen
+	c.dirCache = map[string]*dirEntry{}
+	c.rounds = map[probeKey]*roundEntry{}
+}
+
+// allowN takes n requests from the token bucket, all or none.
+func (c *Checker) allowN(n int) bool {
+	c.mu.Lock()
+	l, r := c.limiter, c.cfg.RequestRate
+	c.mu.Unlock()
+	if r <= 0 {
+		return false
+	}
+	return l.AllowN(time.Now(), n)
 }
 
 // Config returns the current configuration.
@@ -384,18 +433,23 @@ type jobInput struct {
 // authPlan is what the checker decided about presenting a credential for one
 // job input.
 type authPlan struct {
-	credID     string
-	token      string // to present in the probe; empty for public namespaces
-	static     coverage
-	detail     string
-	protected  bool
-	usable     bool // a probe can be made (public, or an unexpired candidate)
-	tokenStale bool // the probe credential is expired or about to be
-	// decisive is set when a refusal of the probe credential speaks for the
-	// credential the plugin would present: it covers the object by its claims
-	// (the plugin prefers such a credential), none of the candidates does, or
-	// there is only one.
-	decisive bool
+	credID string
+	token  string // to present; empty for public namespaces
+	static coverage
+	// detail explains why no read can be made (fixed text).
+	detail string
+	// claimDetail is the claims evaluation, for the debug log only.
+	claimDetail string
+	usable      bool // a read can be made (public, or an unexpired credential)
+	// notFoundDecisive: a 404 to this read is about the object -- the
+	// namespace is public, or the credential's claims cover the object.
+	notFoundDecisive bool
+	// denialDecisive: a refusal of this read speaks for the credential the
+	// plugin presents, and the claims agree it cannot read the object. Only
+	// when the job has exactly one credential and the URL names none: the
+	// plugin then presents that one, and with several it picks by its own
+	// acceptability test.
+	denialDecisive bool
 }
 
 // Cycle evaluates the given jobs (the whole queue; only idle jobs are
@@ -404,6 +458,7 @@ type authPlan struct {
 func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 	c.cycleMu.Lock()
 	defer c.cycleMu.Unlock()
+	c.pickUpSources()
 
 	cfg := c.Config()
 	now := c.now()
@@ -413,17 +468,19 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 
 	// Jobs of interest, and the bookkeeping for jobs that left the queue.
 	present := make(map[JobID]bool, len(jobs))
+	byID := make(map[JobID]*Job, len(jobs))
 	var work []jobInput
 	for i := range jobs {
 		j := &jobs[i]
 		present[j.ID] = true
+		byID[j.ID] = j
 		if j.Status != jobStatusIdle || strings.HasPrefix(j.LastHoldReason, HoldReasonPrefix) {
 			continue
 		}
 		c.mu.Lock()
-		alreadyHeld := c.held[j.ID]
+		sig, alreadyHeld := c.held[j.ID]
 		c.mu.Unlock()
-		if alreadyHeld {
+		if alreadyHeld && sig == j.signature() {
 			continue
 		}
 		for _, in := range j.inputs() {
@@ -442,14 +499,14 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 		}
 	}
 	c.mu.Unlock()
-	c.expire(now)
+	c.expire(now, cfg)
 
 	// Director lookups: one per object URL.
 	c.refreshDirector(ctx, work, cfg)
 
-	// Credentials and probes: one probe per (object URL, credential identity).
-	// Jobs of one owner with the same credentials and the same input share a
-	// plan, so a large cluster costs one credential evaluation, not one per job.
+	// Credentials and origin reads: one round per (object URL, credential
+	// identity). Jobs of one owner with the same credentials and the same
+	// input share a plan, so a large cluster costs one credential evaluation.
 	plans := make([]authPlan, len(work))
 	credCache := map[string]credLoad{}
 	planCache := map[string]authPlan{}
@@ -467,7 +524,7 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 		plans[i] = p
 	}
 	if cfg.Probe {
-		c.refreshProbes(ctx, work, plans)
+		c.refreshRounds(ctx, work, plans, cfg, now)
 	}
 
 	// Verdicts.
@@ -526,31 +583,37 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 	c.mu.Unlock()
 
 	if cfg.Mode == ModeEnforcing {
-		c.hold(ctx, holdable, cfg)
+		c.hold(ctx, holdable, byID, cfg)
 	} else {
 		c.announce(holdable)
 	}
 }
 
-// expire drops cache entries past their lifetime.
-func (c *Checker) expire(now time.Time) {
+// expire drops director results past their lifetime, and rounds old enough
+// that no confirmation could still use them.
+func (c *Checker) expire(now time.Time, cfg Config) {
 	for k, e := range c.dirCache {
 		if !now.Before(e.expires) {
 			delete(c.dirCache, k)
 		}
 	}
-	for k, e := range c.probeCache {
-		if !now.Before(e.expires) {
-			delete(c.probeCache, k)
+	keep := 2*max(cfg.TTL, cfg.ConfirmDelay) + cfg.RetryAfter
+	for k, r := range c.rounds {
+		if now.Sub(r.at) > keep {
+			delete(c.rounds, k)
 		}
 	}
 }
 
-// staleFor reports whether a not-found observed at at cannot be applied to a
-// job submitted at qdate: only jobs submitted strictly before the observation
-// (in whole seconds, QDate's resolution) are covered by it.
-func staleFor(at, qdate time.Time) bool {
-	return qdate.IsZero() || qdate.Unix() >= at.Unix()
+// firstAfter returns the first observation in streak made after qdate (in
+// whole seconds, QDate's resolution).
+func firstAfter(streak []time.Time, qdate time.Time) (time.Time, bool) {
+	for _, t := range streak {
+		if t.Unix() > qdate.Unix() {
+			return t, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // refreshDirector runs the director lookups the cycle needs, most-referenced
@@ -562,9 +625,7 @@ func (c *Checker) refreshDirector(ctx context.Context, work []jobInput, cfg Conf
 	}
 	needs := map[string]*need{}
 	for _, w := range work {
-		e := c.dirCache[w.in.Key]
-		refresh := e == nil || (e.res.outcome == outcomeNotFound && staleFor(e.at, w.job.QDate) && !w.job.QDate.IsZero())
-		if !refresh {
+		if c.dirCache[w.in.Key] != nil {
 			continue
 		}
 		n := needs[w.in.Key]
@@ -595,7 +656,7 @@ func (c *Checker) refreshDirector(ctx context.Context, work []jobInput, cfg Conf
 			c.dirCache[n.in.Key] = &dirEntry{res: res, at: now, expires: now.Add(cfg.TTL)}
 			continue
 		}
-		if !c.allow() {
+		if !c.allowN(1) {
 			c.bump(func(s *Stats) { s.RateLimitedTotal++ })
 			continue
 		}
@@ -618,13 +679,20 @@ type credLoad struct {
 	err   error
 }
 
-// planAuth decides which credential the plugin would present for a job input
-// and whether it can read the object, judging by its claims.
+// planAuth decides which credential to present for a job input and what a
+// refusal or a 404 of that read would mean.
+//
+// The Pelican plugin takes the first of the job's credentials that is valid
+// and that it judges acceptable for the namespace, otherwise the first one it
+// found. For a URL naming a credential it looks for a file without the .use
+// suffix the starter writes, and on missing it walks every credential except
+// scitokens.use. So which credential is presented is certain only when the
+// job has one and the URL names none.
 func (c *Checker) planAuth(w jobInput, ns NamespaceInfo, cache map[string]credLoad, now time.Time) authPlan {
 	if !ns.RequireToken {
-		return authPlan{static: coverYes, usable: true}
+		return authPlan{static: coverYes, usable: true, notFoundDecisive: true}
 	}
-	p := authPlan{protected: true}
+	var p authPlan
 	if c.creds == nil {
 		p.static, p.detail = coverUnknown, "credential lookup is not configured"
 		return p
@@ -637,11 +705,11 @@ func (c *Checker) planAuth(w jobInput, ns NamespaceInfo, cache map[string]credLo
 		cache[key] = load
 	}
 	if load.err != nil {
-		p.static, p.detail = coverUnknown, "credentials unreadable: "+load.err.Error()
+		p.static, p.detail = coverUnknown, "the job's credentials could not be read"
+		p.claimDetail = load.err.Error()
 		return p
 	}
-	cands := selectCredentials(load.creds, w.in.TokenName)
-	// The plugin tries scitokens first, then the rest in name order.
+	cands := append([]Credential(nil), load.creds...)
 	sort.SliceStable(cands, func(a, b int) bool {
 		if (cands[a].Service == "scitokens") != (cands[b].Service == "scitokens") {
 			return cands[a].Service == "scitokens"
@@ -658,66 +726,86 @@ func (c *Checker) planAuth(w jobInput, ns NamespaceInfo, cache map[string]credLo
 	}
 	p.credID = w.job.Owner + "|" + strings.Join(names, ",")
 
-	anyUnknown := false
-	var noDetail string
-	var covering, fallback *Credential
-	var coveringClaims, fallbackClaims tokenClaims
+	allNo := true
+	staleCovering := false
+	var details []string
+	var covering *Credential
 	for i := range cands {
 		claims, err := parseTokenClaims(cands[i].Token)
 		if err != nil {
-			anyUnknown = true
+			allNo = false
+			details = append(details, cands[i].Service+": unparsable")
 			continue
 		}
 		cov, detail := tokenCovers(claims, ns, w.in.Path)
-		switch cov {
-		case coverYes:
-			// Prefer an unexpired covering credential, as the plugin does.
-			if covering == nil || (coveringClaims.expiredBy(now, expirySlack) && !claims.expiredBy(now, expirySlack)) {
-				covering, coveringClaims = &cands[i], claims
-			}
-		case coverNo:
-			if noDetail == "" {
-				noDetail = detail
-			}
-		default:
-			anyUnknown = true
+		if detail != "" {
+			details = append(details, cands[i].Service+": "+detail)
 		}
-		if fallback == nil {
-			fallback, fallbackClaims = &cands[i], claims
+		if cov != coverNo {
+			allNo = false
+		}
+		if cov == coverYes {
+			if claims.expiredBy(now, expirySlack) {
+				staleCovering = true
+			} else if covering == nil {
+				covering = &cands[i]
+			}
 		}
 	}
+	p.claimDetail = strings.Join(details, "; ")
 
 	switch {
 	case covering != nil:
-		p.static = coverYes
-		p.token = covering.Token
-		p.tokenStale = coveringClaims.expiredBy(now, expirySlack)
-	case anyUnknown:
-		p.static, p.detail = coverUnknown, "a credential's claims could not be evaluated"
-		if fallback != nil {
-			p.token = fallback.Token
-			p.tokenStale = fallbackClaims.expiredBy(now, expirySlack)
-		}
+		p.static, p.token, p.notFoundDecisive = coverYes, covering.Token, true
+	case staleCovering:
+		p.static, p.detail = coverYes, "the job's credential is expired or about to expire; rechecked after it is refreshed"
 	default:
-		p.static, p.detail = coverNo, noDetail
-		if fallback != nil {
-			p.token = fallback.Token
-			p.tokenStale = fallbackClaims.expiredBy(now, expirySlack)
+		p.static = coverUnknown
+		if allNo {
+			p.static = coverNo
+		}
+		claims, err := parseTokenClaims(cands[0].Token)
+		if err == nil && claims.expiredBy(now, expirySlack) {
+			p.detail = "the job's credential is expired or about to expire; rechecked after it is refreshed"
+		} else {
+			p.token = cands[0].Token
+			p.denialDecisive = p.static == coverNo && len(cands) == 1 && w.in.TokenName == ""
 		}
 	}
-	p.usable = p.token != "" && !p.tokenStale
-	p.decisive = p.static != coverUnknown || len(cands) == 1
+	p.usable = p.token != ""
 	return p
 }
 
-// refreshProbes runs the probes the cycle needs, one per (URL, credential
-// identity), as far as the rate limit allows.
-func (c *Checker) refreshProbes(ctx context.Context, work []jobInput, plans []authPlan) {
+// roundDue reports whether a (URL, credential) needs a new round of origin
+// reads for this job input: none yet, the last is due for renewal, or a
+// negative observation needs one made after the job's submission or a
+// confirmation ConfirmDelay after it.
+func roundDue(r *roundEntry, w jobInput, p authPlan, cfg Config, now time.Time) bool {
+	if r == nil || !now.Before(r.nextDue) {
+		return true
+	}
+	decisive := (r.outcome == outcomeNotFound && p.notFoundDecisive) || (r.outcome == outcomeDenied && p.denialDecisive)
+	if !decisive || w.job.QDate.IsZero() {
+		return false
+	}
+	first, ok := firstAfter(r.streak, w.job.QDate)
+	if !ok {
+		return true
+	}
+	return r.at.Sub(first) < cfg.ConfirmDelay && !now.Before(first.Add(cfg.ConfirmDelay))
+}
+
+// refreshRounds runs the rounds of origin reads the cycle needs, one per
+// (URL, credential identity), as far as the rate limit allows. A round reads
+// every origin the director listed until one returns data; it takes one
+// token per origin up front.
+func (c *Checker) refreshRounds(ctx context.Context, work []jobInput, plans []authPlan, cfg Config, now time.Time) {
 	type need struct {
-		key      probeKey
-		location string
-		token    string
-		jobs     int
+		key     probeKey
+		origins []string
+		token   string
+		claims  string
+		jobs    int
 	}
 	needs := map[probeKey]*need{}
 	for i, w := range work {
@@ -727,14 +815,12 @@ func (c *Checker) refreshProbes(ctx context.Context, work []jobInput, plans []au
 			continue
 		}
 		k := probeKey{url: w.in.Key, credID: p.credID}
-		pe := c.probeCache[k]
-		refresh := pe == nil || (pe.res.outcome == outcomeNotFound && staleFor(pe.at, w.job.QDate) && !w.job.QDate.IsZero())
-		if !refresh {
+		if !roundDue(c.rounds[k], w, p, cfg, now) {
 			continue
 		}
 		n := needs[k]
 		if n == nil {
-			n = &need{key: k, location: e.res.location, token: p.token}
+			n = &need{key: k, origins: e.res.origins, token: p.token, claims: p.claimDetail}
 			needs[k] = n
 		}
 		n.jobs++
@@ -753,31 +839,84 @@ func (c *Checker) refreshProbes(ctx context.Context, work []jobInput, plans []au
 		return order[a].key.credID < order[b].key.credID
 	})
 
-	cfg := c.Config()
 	for _, n := range order {
 		if ctx.Err() != nil {
 			return
 		}
-		if !c.allow() {
+		if !c.allowN(len(n.origins)) {
 			c.bump(func(s *Stats) { s.RateLimitedTotal++ })
 			continue
 		}
 		start := c.now()
-		res := c.prober.probe(ctx, n.location, n.token)
-		ttl := cfg.TTL
-		if res.outcome == outcomeTransient {
-			ttl = cfg.RetryAfter
+		out, detail := c.runRound(ctx, n.key, n.origins, n.token)
+		if e := c.dirCache[n.key.url]; e != nil && !e.res.complete && (out == outcomeNotFound || out == outcomeDenied) {
+			out, detail = outcomeUndecidable, "the director's origin list may be incomplete"
+		}
+		if out == outcomeTransient {
 			c.bump(func(s *Stats) { s.TransientTotal++ })
 		}
-		c.bump(func(s *Stats) { s.ProbesTotal++ })
-		c.debugf("probe %s (credential %s): status %d %s", n.key.url, credLabel(n.key.credID), res.status, res.detail)
-		c.probeCache[n.key] = &probeEntry{res: res, at: start, expires: start.Add(ttl)}
+		if n.claims != "" {
+			c.debugf("round %s (credential %s): claims: %s", n.key.url, credLabel(n.key.credID), n.claims)
+		}
+		c.debugf("round %s (credential %s): %s", n.key.url, credLabel(n.key.credID), detail)
+		c.recordRound(n.key, out, detail, start, cfg)
 	}
 }
 
+// runRound reads one byte from each origin in turn, stopping at the first
+// that returns data or that gives no answer.
+func (c *Checker) runRound(ctx context.Context, k probeKey, origins []string, token string) (outcome, string) {
+	notFound, denied := 0, 0
+	for _, o := range origins {
+		res := c.prober.probe(ctx, o, token)
+		c.bump(func(s *Stats) { s.ProbesTotal++ })
+		c.debugf("read %s from origin %s (credential %s): status %d %s", k.url, originHost(o), credLabel(k.credID), res.status, res.debug)
+		switch res.outcome {
+		case outcomeOK:
+			return outcomeOK, "an origin returned data"
+		case outcomeNotFound:
+			notFound++
+		case outcomeDenied:
+			denied++
+		case outcomeUndecidable:
+			return outcomeUndecidable, res.detail
+		default:
+			return outcomeTransient, res.detail
+		}
+	}
+	switch {
+	case notFound == len(origins):
+		return outcomeNotFound, fmt.Sprintf("every origin (%d) returned 404", len(origins))
+	case denied == len(origins):
+		return outcomeDenied, fmt.Sprintf("every origin (%d) refused the credential", len(origins))
+	default:
+		return outcomeUndecidable, "origins disagree (some 404, some 401/403)"
+	}
+}
+
+// recordRound stores a round, extending the streak when it repeats the
+// previous not-found or denied outcome.
+func (c *Checker) recordRound(k probeKey, out outcome, detail string, start time.Time, cfg Config) {
+	prev := c.rounds[k]
+	r := &roundEntry{outcome: out, detail: detail, at: start, nextDue: start.Add(cfg.TTL)}
+	if out == outcomeTransient {
+		r.nextDue = start.Add(cfg.RetryAfter)
+	}
+	if out == outcomeNotFound || out == outcomeDenied {
+		if prev != nil && prev.outcome == out {
+			r.streak = append(r.streak, prev.streak...)
+		}
+		r.streak = append(r.streak, start)
+		if len(r.streak) > maxStreak {
+			r.streak = r.streak[len(r.streak)-maxStreak:]
+		}
+	}
+	c.rounds[k] = r
+}
+
 // evaluate turns the cached observations into a verdict for one job input.
-// raw is the same verdict without the submission-time rule, for URL-level
-// reporting.
+// raw is the URL-level state, without the submission-time and confirmation
+// rules.
 func (c *Checker) evaluate(w jobInput, p authPlan, cfg Config) (iv InputVerdict, raw URLState) {
 	iv.URL = w.in.Key
 	defer func() {
@@ -796,76 +935,73 @@ func (c *Checker) evaluate(w jobInput, p authPlan, cfg Config) (iv InputVerdict,
 	case outcomeTransient:
 		iv.State, iv.Detail = StateError, e.res.detail
 		return iv, raw
-	case outcomeUndecidable:
+	case outcomeRedirect:
+	default:
 		iv.State, iv.Detail = StateUnknown, e.res.detail
 		return iv, raw
-	case outcomeNotFound:
-		raw = URLState{State: StateNotFound, Detail: e.res.detail, CheckedAt: e.at}
-		return notFoundVerdict(iv, w, e.at, e.res.detail), raw
 	}
 
-	// The director redirected.
-	if cfg.Probe && p.usable {
-		pe := c.probeCache[probeKey{url: w.in.Key, credID: p.credID}]
-		if pe == nil {
-			iv.State, iv.Detail = StatePending, "object read not yet made (rate limited)"
-			return iv, raw
-		}
-		iv.CheckedAt = pe.at
-		switch pe.res.outcome {
-		case outcomeOK:
-			iv.State = StateOK
-		case outcomeNotFound:
-			raw = URLState{State: StateNotFound, Detail: pe.res.detail, CheckedAt: pe.at}
-			iv = notFoundVerdict(iv, w, pe.at, pe.res.detail)
-		case outcomeDenied:
-			switch {
-			case p.protected && p.decisive:
-				iv.State, iv.Holdable = StateDenied, true
-				iv.Detail = pe.res.detail + " for the job's credential"
-				if p.static == coverNo && p.detail != "" {
-					iv.Detail += " (" + p.detail + ")"
-				}
-			case p.protected:
-				iv.State, iv.Detail = StateUnknown, pe.res.detail+" for one of the job's credentials; the plugin may present another"
-			default:
-				iv.State, iv.Detail = StateUnknown, pe.res.detail+" for an anonymous read of a public namespace"
-			}
-		case outcomeUndecidable:
-			iv.State, iv.Detail = StateUnknown, pe.res.detail
-		default:
-			iv.State, iv.Detail = StateError, pe.res.detail
-		}
+	if !cfg.Probe {
+		iv.State, iv.Detail = StateUnknown, "not verified (origin reads disabled)"
 		return iv, raw
 	}
-
-	// No probe: only the claims can speak.
-	switch {
-	case p.protected && p.static == coverNo && (!cfg.Probe || p.tokenStale):
-		iv.State, iv.Holdable, iv.Detail = StateDenied, true, p.detail
-	case p.protected && p.static == coverUnknown:
+	if !p.usable {
 		iv.State, iv.Detail = StateUnknown, p.detail
-	case p.protected && p.tokenStale:
-		iv.State, iv.Detail = StateUnknown, "the job's credential is expired; existence not verified until it is refreshed"
+		return iv, raw
+	}
+	r := c.rounds[probeKey{url: w.in.Key, credID: p.credID}]
+	if r == nil {
+		iv.State, iv.Detail = StatePending, "origin read not yet made (rate limited)"
+		return iv, raw
+	}
+	iv.CheckedAt = r.at
+	switch r.outcome {
+	case outcomeOK:
+		iv.State = StateOK
+	case outcomeTransient:
+		iv.State, iv.Detail = StateError, r.detail
+	case outcomeNotFound:
+		raw = URLState{State: StateNotFound, Detail: r.detail, CheckedAt: r.at}
+		if !p.notFoundDecisive {
+			iv.State, iv.Detail = StateUnknown, r.detail+" to a credential whose scopes may not cover the object"
+			return iv, raw
+		}
+		iv = confirmed(iv, w, r, StateNotFound, cfg)
+	case outcomeDenied:
+		raw = URLState{State: StateDenied, Detail: r.detail, CheckedAt: r.at}
+		switch {
+		case p.static == coverYes:
+			iv.State, iv.Detail = StateUnknown, r.detail+", although its scopes cover the object (likely a server-side problem)"
+		case !p.denialDecisive:
+			iv.State, iv.Detail = StateUnknown, r.detail+"; the plugin may present another credential"
+		default:
+			iv = confirmed(iv, w, r, StateDenied, cfg)
+		}
 	default:
-		iv.State, iv.Detail = StateUnknown, "existence not verified (object reads disabled)"
+		iv.State, iv.Detail = StateUnknown, r.detail
 	}
 	return iv, raw
 }
 
-// notFoundVerdict applies the submission-time rule to a not-found observed at
-// at: it holds only for jobs submitted before the observation.
-func notFoundVerdict(iv InputVerdict, w jobInput, at time.Time, detail string) InputVerdict {
-	iv.CheckedAt = at
+// confirmed applies the confirmation rule to a not-found or denied round: the
+// verdict holds only with two consistent observations at least ConfirmDelay
+// apart, the first made after the job was submitted.
+func confirmed(iv InputVerdict, w jobInput, r *roundEntry, state State, cfg Config) InputVerdict {
 	if w.job.QDate.IsZero() {
-		iv.State, iv.Detail = StateUnknown, "object not found, but the job has no QDate"
+		iv.State, iv.Detail = StateUnknown, r.detail+", but the job has no QDate"
 		return iv
 	}
-	if staleFor(at, w.job.QDate) {
-		iv.State, iv.Detail = StatePending, "object not found before this job was submitted; rechecking"
+	first, ok := firstAfter(r.streak, w.job.QDate)
+	if !ok {
+		iv.State, iv.Detail = StatePending, r.detail+" before this job was submitted; rechecking"
 		return iv
 	}
-	iv.State, iv.Holdable, iv.Detail = StateNotFound, true, detail
+	iv.CheckedAt = first
+	if r.at.Sub(first) < cfg.ConfirmDelay {
+		iv.State, iv.Detail = StatePending, r.detail+"; confirming"
+		return iv
+	}
+	iv.State, iv.Holdable, iv.Detail, iv.ConfirmedAt = state, true, r.detail, r.at
 	return iv
 }
 
@@ -894,18 +1030,28 @@ func firstHoldable(inputs []InputVerdict) InputVerdict {
 	return InputVerdict{}
 }
 
-// holdReason is the HoldReason for a job held over input iv.
+// holdReason is the HoldReason for a job held over input iv. It holds only
+// fixed text, the job's own URL and times.
 func holdReason(w jobInput, iv InputVerdict) string {
+	first := iv.CheckedAt.UTC().Format(time.RFC3339)
+	second := iv.ConfirmedAt.UTC().Format(time.RFC3339)
 	if iv.State == StateNotFound {
-		return fmt.Sprintf("%s input %s does not exist (checked %s, job submitted %s)",
-			HoldReasonPrefix, iv.URL, iv.CheckedAt.UTC().Format(time.RFC3339), w.job.QDate.UTC().Format(time.RFC3339))
+		return fmt.Sprintf("%s input %s does not exist (no origin had it at %s or at %s; job submitted %s)",
+			HoldReasonPrefix, iv.URL, first, second, w.job.QDate.UTC().Format(time.RFC3339))
 	}
-	return fmt.Sprintf("%s the job's credentials cannot read input %s: %s (checked %s)",
-		HoldReasonPrefix, iv.URL, iv.Detail, iv.CheckedAt.UTC().Format(time.RFC3339))
+	return fmt.Sprintf("%s the job's credential cannot read input %s (every origin refused it at %s and at %s, and its scopes do not cover the object)",
+		HoldReasonPrefix, iv.URL, first, second)
+}
+
+// HoldTarget is a job to hold and the inputs it was checked with.
+type HoldTarget struct {
+	ID             JobID
+	TransferInput  string
+	ContainerImage string
 }
 
 // hold puts up to HoldLimit jobs on hold, one schedd call per distinct reason.
-func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, cfg Config) {
+func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, jobs map[JobID]*Job, cfg Config) {
 	if len(holdable) == 0 {
 		return
 	}
@@ -918,20 +1064,27 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, cfg Config) {
 		holdable = holdable[:cfg.HoldLimit]
 	}
 
-	byReason := map[string][]JobID{}
+	byReason := map[string][]HoldTarget{}
 	var reasons []string
 	for _, v := range holdable {
+		j := jobs[v.Job]
+		if j == nil {
+			continue
+		}
 		if _, ok := byReason[v.HoldReason]; !ok {
 			reasons = append(reasons, v.HoldReason)
 		}
-		byReason[v.HoldReason] = append(byReason[v.HoldReason], v.Job)
+		byReason[v.HoldReason] = append(byReason[v.HoldReason], HoldTarget{ID: j.ID, TransferInput: j.TransferInput, ContainerImage: j.ContainerImage})
 	}
 
 	for _, reason := range reasons {
-		ids := byReason[reason]
-		constraint := HoldConstraint(ids)
+		targets := byReason[reason]
+		ids := make([]JobID, len(targets))
+		for i, t := range targets {
+			ids[i] = t.ID
+		}
 		c.infof("sandbox validation: holding job(s) %s: %s", jobList(ids), reason)
-		n, err := c.holder.HoldJobs(ctx, constraint, reason)
+		n, err := c.holder.HoldJobs(ctx, HoldConstraint(targets), reason)
 		if err != nil {
 			c.bump(func(s *Stats) { s.HoldFailuresTotal++ })
 			c.infof("sandbox validation: hold of job(s) %s failed: %v", jobList(ids), err)
@@ -940,8 +1093,10 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, cfg Config) {
 			}
 		}
 		c.mu.Lock()
-		for _, id := range ids {
-			c.held[id] = true
+		for _, t := range targets {
+			// A job that did not match (its inputs changed, or it started)
+			// is skipped only while its inputs are the ones checked.
+			c.held[t.ID] = t.TransferInput + "\x00" + t.ContainerImage
 		}
 		c.stats.HeldTotal += int64(n)
 		c.mu.Unlock()
@@ -949,7 +1104,8 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, cfg Config) {
 }
 
 // ErrNothingHeld is returned by a Holder when the schedd acted on no job (for
-// example, every job had started running meanwhile). The jobs are not retried.
+// example, every job had started running or had its inputs edited
+// meanwhile). The jobs are not retried with the same inputs.
 var ErrNothingHeld = errors.New("no job matched the hold constraint")
 
 // announce logs, once per job and reason, the holds observing mode withholds.
@@ -965,13 +1121,45 @@ func (c *Checker) announce(holdable []JobVerdict) {
 	}
 }
 
-// HoldConstraint selects exactly ids, and only while they are idle.
-func HoldConstraint(ids []JobID) string {
-	parts := make([]string, len(ids))
-	for i, id := range ids {
-		parts[i] = fmt.Sprintf("(ClusterId == %d && ProcId == %d)", id.Cluster, id.Proc)
+// HoldConstraint selects exactly the targets, only while they are idle and
+// still have the inputs that were checked.
+func HoldConstraint(targets []HoldTarget) string {
+	parts := make([]string, len(targets))
+	for i, t := range targets {
+		parts[i] = fmt.Sprintf("(ClusterId == %d && ProcId == %d && %s && %s)",
+			t.ID.Cluster, t.ID.Proc, pinString("TransferInput", t.TransferInput), pinString("ContainerImage", t.ContainerImage))
 	}
 	return "JobStatus == 1 && (" + strings.Join(parts, " || ") + ")"
+}
+
+// pinString is a ClassAd test that attr still has value; an empty value
+// matches an absent or empty attribute.
+func pinString(attr, value string) string {
+	if value == "" {
+		return fmt.Sprintf("(%s =?= undefined || %s =?= \"\")", attr, attr)
+	}
+	return fmt.Sprintf("%s =?= %s", attr, QuoteClassAdString(value))
+}
+
+// QuoteClassAdString renders s as a ClassAd string literal.
+func QuoteClassAdString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case ch == '\\':
+			b.WriteString(`\\`)
+		case ch == '"':
+			b.WriteString(`\"`)
+		case ch < 0x20 || ch == 0x7f:
+			fmt.Fprintf(&b, `\%03o`, ch)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func jobList(ids []JobID) string {
@@ -1006,12 +1194,23 @@ func credLabel(credID string) string {
 	return credID
 }
 
+// originHost is an origin URL's host, for the debug log.
+func originHost(o string) string {
+	if u, err := url.Parse(o); err == nil {
+		return u.Host
+	}
+	return "?"
+}
+
 func describeDirector(r directorResult) string {
 	switch r.outcome {
 	case outcomeRedirect:
-		return fmt.Sprintf("redirect, namespace %s require-token=%v issuers=%v", r.namespace.Namespace, r.namespace.RequireToken, r.namespace.Issuers)
-	case outcomeNotFound:
-		return "not found: " + r.detail + withDebug(r.debug)
+		hosts := make([]string, len(r.origins))
+		for i, o := range r.origins {
+			hosts[i] = originHost(o)
+		}
+		return fmt.Sprintf("redirect, namespace %s require-token=%v issuers=%v origins=%v complete=%v",
+			r.namespace.Namespace, r.namespace.RequireToken, r.namespace.Issuers, hosts, r.complete)
 	case outcomeUndecidable:
 		return "not checkable: " + r.detail + withDebug(r.debug)
 	default:
@@ -1023,7 +1222,7 @@ func withDebug(msg string) string {
 	if msg == "" {
 		return ""
 	}
-	return "; director said " + msg
+	return "; " + msg
 }
 
 func (c *Checker) bump(f func(*Stats)) {

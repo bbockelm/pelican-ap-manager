@@ -14,6 +14,7 @@ const (
 	macroSandboxRequestRate  = "PELICAN_MANAGER_SANDBOX_REQUEST_RATE"
 	macroSandboxProbe        = "PELICAN_MANAGER_SANDBOX_PROBE"
 	macroSandboxCheckTTL     = "PELICAN_MANAGER_SANDBOX_CHECK_TTL"
+	macroSandboxConfirmDelay = "PELICAN_MANAGER_SANDBOX_CONFIRM_DELAY"
 	macroSandboxHoldLimit    = "PELICAN_MANAGER_SANDBOX_HOLD_LIMIT"
 	macroOSDFDiscoveryURL    = "PELICAN_MANAGER_OSDF_DISCOVERY_URL"
 	macroSandboxFederations  = "PELICAN_MANAGER_SANDBOX_FEDERATIONS"
@@ -63,6 +64,11 @@ func loadSandboxValidation(cfg *condorconfig.Config) (SandboxValidation, error) 
 		return sv, fmt.Errorf("invalid %s: %w", macroSandboxCheckTTL, err)
 	} else if d > 0 {
 		sv.TTL = d
+	}
+	if d, err := parseDurationMacro(cfg, macroSandboxConfirmDelay); err != nil {
+		return sv, fmt.Errorf("invalid %s: %w", macroSandboxConfirmDelay, err)
+	} else if d > 0 {
+		sv.ConfirmDelay = d
 	}
 	if v := firstStringMacro(cfg, macroSandboxHoldLimit); v != "" {
 		n, err := strconv.Atoi(strings.TrimSpace(v))

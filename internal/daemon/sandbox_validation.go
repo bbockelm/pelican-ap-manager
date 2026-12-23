@@ -70,8 +70,8 @@ func (s *Service) logSandboxConfig(sv config.SandboxValidation) {
 	if creds == "" {
 		creds = "none (SEC_CREDENTIAL_DIRECTORY_OAUTH unset; protected namespaces are not checked)"
 	}
-	s.Printf("sandbox validation: mode=%s request_rate=%g/s probe=%v ttl=%s hold_limit=%d osdf_discovery=%s federations=%s credentials=%s",
-		sv.Mode, sv.RequestRate, sv.Probe, sv.TTL, sv.HoldLimit, sv.OSDFDiscoveryURL, strings.Join(sv.Federations, ","), creds)
+	s.Printf("sandbox validation: mode=%s request_rate=%g/s probe=%v ttl=%s confirm_delay=%s hold_limit=%d osdf_discovery=%s federations=%s credentials=%s",
+		sv.Mode, sv.RequestRate, sv.Probe, sv.TTL, sv.ConfirmDelay, sv.HoldLimit, sv.OSDFDiscoveryURL, strings.Join(sv.Federations, ","), creds)
 }
 
 // runSandboxValidation validates idle jobs' inputs every poll interval until
@@ -195,6 +195,7 @@ func (s *Service) buildSandboxValidationAds() []map[string]any {
 		"ValidationMode":                 string(st.Mode),
 		"ValidationProbe":                cfg.Probe,
 		"ValidationRequestRate":          cfg.RequestRate,
+		"ValidationConfirmDelay":         int64(cfg.ConfirmDelay / time.Second),
 		"ValidationJobsEvaluated":        st.JobsEvaluated,
 		"ValidationJobsReady":            st.JobsReady,
 		"ValidationJobsNotReady":         st.JobsNotReady,

@@ -377,18 +377,26 @@ PELICAN_MANAGER_SANDBOX_VALIDATION = observing   # off | observing | enforcing
 - `enforcing` holds those jobs.
 - `off` makes no requests.
 
-For each distinct object URL the daemon asks the federation's director for an origin (`GET <director>/api/v1.0/director/origin/<path>?directread`, no credential, redirect not followed) and reads one byte from that origin (`Range: bytes=0-0`). Caches are never consulted. For a namespace that requires a token, the read presents the credential the Pelican plugin would use for the job. Checks are shared by every job with the same (URL, credential); results are reused for `PELICAN_MANAGER_SANDBOX_CHECK_TTL`.
+For each distinct object URL the daemon asks the federation's director for its origins (`GET <director>/api/v1.0/director/origin/<path>?directread&skipstat`, no credential, redirect not followed; the origins are the redirect target and the `Link` header). It then reads one byte (`Range: bytes=0-0`) from each origin in turn until one returns data. Caches are never consulted. For a namespace that requires a token, the read presents a credential of the job's whose scopes cover the object, or else the one the Pelican plugin would present. Checks are shared by every job with the same (URL, credential); results are reused for `PELICAN_MANAGER_SANDBOX_CHECK_TTL`.
 
 Only federations whose discovery host is in `PELICAN_MANAGER_SANDBOX_FEDERATIONS` are contacted, and only over https. Inputs from other federations, from namespaces with no origin accepting direct reads (the director answers 405), or redirected to a non-https origin are reported as `unknown` and never held.
 
 A job is held when:
 
-- **the object does not exist** — the origin answered 404, or the director reported that no origin has it. The observation applies only to jobs submitted (`QDate`) before it was made; a job submitted later waits for a fresh check.
-- **its credentials cannot read the object** — the origin answered 401/403 to the job's credential, or, when no read can be made (probing off, or the credential expired), the credential's issuer is not one the namespace accepts or no `storage.read`/`read` scope covers the object.
+- **the object does not exist** — every origin the director listed answered 404, the read presented no credential or one whose scopes cover the object, and the director's list is complete (a `Link` header with fewer than 6 origins, all https).
+- **its credential cannot read the object** — every origin answered 401 or 403, the job has exactly one credential, the URL names none, and that credential's issuer or scopes do not cover the object.
 
-Timeouts, 5xx responses, other director errors (including 401/403), and unreachable, DNS or TLS failures never hold a job; the check is retried a minute later. A job with no credential for a protected namespace, or whose credentials cannot be read, is not held.
+Either needs two such observations at least `PELICAN_MANAGER_SANDBOX_CONFIRM_DELAY` apart, the first made after the job was submitted (`QDate`). Any other result in between starts over.
 
-Holds are by explicit job id with `JobStatus == 1` in the constraint, at most `PELICAN_MANAGER_SANDBOX_HOLD_LIMIT` per cycle. The hold reason starts with `pelican-man:` and names the URL, the failure and the check time. The schedd records `HoldReasonCode = 1` (`JobHeldByUser`) for holds made over `ACT_ON_JOBS`. A job released after such a hold (its `LastHoldReason` starts with `pelican-man:`) is not checked again.
+Nothing else holds a job:
+
+- The director's own "no origin has the object" answer.
+- A refusal of a credential whose scopes cover the object.
+- A credential's claims without a refused read.
+- An expired credential, a missing or unreadable one, or a job with several credentials or a named one.
+- Timeouts, 5xx responses, other director errors (including 401/403), unreachable, DNS or TLS failures. These are retried a minute later.
+
+Holds are by explicit job id with `JobStatus == 1` and the checked `TransferInput` and `ContainerImage` values in the constraint, at most `PELICAN_MANAGER_SANDBOX_HOLD_LIMIT` per cycle. A job whose inputs were edited in the meantime is not held. The hold reason starts with `pelican-man:` and names the URL, the failure and the two observation times. Reasons and advertised errors contain only fixed text, the job's URL and times; server responses go to the debug log. The schedd records `HoldReasonCode = 1` (`JobHeldByUser`) for holds made over `ACT_ON_JOBS`. A job released after such a hold (its `LastHoldReason` starts with `pelican-man:`) is not checked again.
 
 To select these holds, match the code and the prefix. For example, to release them once a fix is in place:
 
@@ -404,7 +412,7 @@ SYSTEM_PERIODIC_RELEASE = HoldReasonCode == 1 && regexp("^pelican-man:", HoldRea
 
 ### Credentials
 
-Credentials are read from HTCondor's OAuth credential directory, `$(SEC_CREDENTIAL_DIRECTORY_OAUTH)/<Owner>/<service>.use`, for the services in the job's `OAuthServicesNeeded` (`*` in a service name is stored as `_`). A URL naming a credential (`<name>+osdf://...`) uses that one; otherwise any of the job's credentials may cover the object. The files are read as root: this works when `condor_master` starts `pelican-man` as root and it drops privileges as usual. Running unprivileged, protected namespaces are reported as `unknown` and never held. Token contents are not logged or advertised.
+Credentials are read from HTCondor's OAuth credential directory, `$(SEC_CREDENTIAL_DIRECTORY_OAUTH)/<Owner>/<service>.use`, for the services in the job's `OAuthServicesNeeded` (`*` in a service name is stored as `_`). Any of the job's credentials whose scopes cover the object is used for reads. The files are read as root: this works when `condor_master` starts `pelican-man` as root and it drops privileges as usual. Running unprivileged, protected namespaces are reported as `unknown` and never held. Token contents are not logged or advertised.
 
 ---
 
@@ -429,9 +437,10 @@ All settings come from HTCondor configuration macros, resolved the same way `con
 | Macro | Default | Meaning |
 |---|---|---|
 | `PELICAN_MANAGER_SANDBOX_VALIDATION` | `observing` | `off`, `observing` (report only) or `enforcing` (hold). |
-| `PELICAN_MANAGER_SANDBOX_REQUEST_RATE` | `1` | Director lookups plus object reads per second, across all jobs. Bursts up to ten seconds' worth. `0` sends none. |
-| `PELICAN_MANAGER_SANDBOX_PROBE` | `true` | Make the 1-byte object read. With `false`, only director answers and credential claims are used. |
-| `PELICAN_MANAGER_SANDBOX_CHECK_TTL` | `10m` | How long a conclusive result per (URL, credential) is reused. |
+| `PELICAN_MANAGER_SANDBOX_REQUEST_RATE` | `1` | Director lookups plus origin reads per second, across all jobs. Bursts up to ten seconds' worth, and at least 6. `0` sends none. |
+| `PELICAN_MANAGER_SANDBOX_PROBE` | `true` | Make the 1-byte origin reads. With `false`, nothing is held. |
+| `PELICAN_MANAGER_SANDBOX_CHECK_TTL` | `10m` | How long a result per (URL, credential) is reused. |
+| `PELICAN_MANAGER_SANDBOX_CONFIRM_DELAY` | `5m` | Least time between the two observations a hold needs. |
 | `PELICAN_MANAGER_SANDBOX_HOLD_LIMIT` | `100` | Most jobs held per cycle. `0` means no limit. |
 | `PELICAN_MANAGER_OSDF_DISCOVERY_URL` | `https://osg-htc.org` | Federation root for `osdf://` and `stash://` URLs. `pelican://host/...` URLs use `https://host`. Must be https. |
 | `PELICAN_MANAGER_SANDBOX_FEDERATIONS` | host of `PELICAN_MANAGER_OSDF_DISCOVERY_URL` | Discovery hosts (`host`, `host:port` or URL; comma or space separated) that may be contacted. |
