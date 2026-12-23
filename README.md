@@ -365,6 +365,35 @@ The rolling working sets stay as JSON payloads. They are the daemon's own scratc
 
 ---
 
+## Input validation
+
+`pelican-man` checks the `osdf://`, `stash://` and `pelican://` inputs of idle jobs (`TransferInput`, and `ContainerImage` when it is such a URL) and holds jobs whose inputs cannot be transferred.
+
+```
+PELICAN_MANAGER_SANDBOX_VALIDATION = observing   # off | observing | enforcing
+```
+
+- `observing` (default) checks and reports; it holds nothing. Each job that would be held is logged once: `would hold job <id>: <reason>`.
+- `enforcing` holds those jobs.
+- `off` makes no requests.
+
+For each distinct object URL the daemon asks the federation's director for the object (`GET <director>/<path>`, redirect not followed) and reads one byte from the server it redirects to (`Range: bytes=0-0`). For a namespace that requires a token, the read presents the credential the Pelican plugin would use for the job. Checks are shared by every job with the same (URL, credential); results are reused for `PELICAN_MANAGER_SANDBOX_CHECK_TTL`.
+
+A job is held when:
+
+- **the object does not exist** — the object server answered 404, or the director reported that no origin has it. The observation applies only to jobs submitted (`QDate`) before it was made; a job submitted later waits for a fresh check.
+- **its credentials cannot read the object** — the object server answered 401/403 to the job's credential, or, when no read can be made (probing off, or the credential expired), the credential's issuer is not one the namespace accepts or no `storage.read`/`read` scope covers the object.
+
+Timeouts, 5xx responses, other director errors, and unreachable, DNS or TLS failures never hold a job; the check is retried a minute later. A job with no credential for a protected namespace, or whose credentials cannot be read, is not held.
+
+Holds are by explicit job id with `JobStatus == 1` in the constraint, at most `PELICAN_MANAGER_SANDBOX_HOLD_LIMIT` per cycle. The hold reason starts with `pelican-man:` and names the URL, the failure and the check time. The schedd records `HoldReasonCode = 1` (`JobHeldByUser`) for holds made over `ACT_ON_JOBS`. A job released after such a hold (its `LastHoldReason` starts with `pelican-man:`) is not checked again.
+
+### Credentials
+
+Credentials are read from HTCondor's OAuth credential directory, `$(SEC_CREDENTIAL_DIRECTORY_OAUTH)/<Owner>/<service>.use`, for the services in the job's `OAuthServicesNeeded` (`*` in a service name is stored as `_`). A URL naming a credential (`<name>+osdf://...`) uses that one; otherwise any of the job's credentials may cover the object. The files are read as root: this works when `condor_master` starts `pelican-man` as root and it drops privileges as usual. Running unprivileged, protected namespaces are reported as `unknown` and never held. Token contents are not logged or advertised.
+
+---
+
 ## Configuration reference
 
 All settings come from HTCondor configuration macros, resolved the same way `condor_config_val` resolves them. `PELICAN_MANAGER.<KEY>` and `-local-name` scoping both work.
@@ -380,6 +409,18 @@ All settings come from HTCondor configuration macros, resolved the same way `con
 | `PELICAN_MANAGER_RULE_DB_ADDRESS` | — | htcondordb address (`auto`, an address-file path, or `host:port`); overrides the JSON store. |
 | `PELICAN_MANAGER_RULE_DB_TABLE` | `pelican_rate_rules` | Table name in htcondordb. |
 | `PELICAN_MANAGER_LIMIT_LEASE` | `STARTUP_LIMIT_MAX_EXPIRATION` | How long an installed limit survives without renewal; renewed at two thirds of it. Capped by the schedd's `STARTUP_LIMIT_MAX_EXPIRATION`. |
+
+### Input validation
+
+| Macro | Default | Meaning |
+|---|---|---|
+| `PELICAN_MANAGER_SANDBOX_VALIDATION` | `observing` | `off`, `observing` (report only) or `enforcing` (hold). |
+| `PELICAN_MANAGER_SANDBOX_REQUEST_RATE` | `1` | Director lookups plus object reads per second, across all jobs. Bursts up to ten seconds' worth. `0` sends none. |
+| `PELICAN_MANAGER_SANDBOX_PROBE` | `true` | Make the 1-byte object read. With `false`, only director answers and credential claims are used. |
+| `PELICAN_MANAGER_SANDBOX_CHECK_TTL` | `10m` | How long a conclusive result per (URL, credential) is reused. |
+| `PELICAN_MANAGER_SANDBOX_HOLD_LIMIT` | `100` | Most jobs held per cycle. `0` means no limit. |
+| `PELICAN_MANAGER_OSDF_DISCOVERY_URL` | `https://osg-htc.org` | Federation root for `osdf://` and `stash://` URLs. `pelican://host/...` URLs use `https://host`. |
+| `SEC_CREDENTIAL_DIRECTORY_OAUTH` | — | HTCondor's OAuth credential directory; unset means protected namespaces are not checked. |
 
 ### Polling and aggregation
 
@@ -458,9 +499,12 @@ condor_status -any -constraint 'MyType == "PelicanLimit"'
 
 # What is actually installed in the schedd right now, from any source.
 pelican-man -limits-all
+
+# Input validation: counts, would-hold vs held, requests made.
+condor_status -any -constraint 'MyType == "PelicanSandboxValidation"'
 ```
 
-Attribute references: [summary ads](docs/pelican-summary-ad-attributes.md), [limit ads](docs/pelican-limit-ad-attributes.md).
+Attribute references: [summary, sandbox and validation ads](docs/pelican-summary-ad-attributes.md), [limit ads](docs/pelican-limit-ad-attributes.md).
 
 `$(SPOOL)/pelican_info.json` carries the same ClassAd content for local inspection, and `$(SPOOL)/pelican_rate_rules.json` shows the rule set as stored.
 

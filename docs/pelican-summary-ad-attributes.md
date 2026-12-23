@@ -116,3 +116,58 @@ Distribution statistics for transfer rates (bytes/sec) of successful attempts in
 - **No Wall-Clock Times**: Wall-clock calculations (earliest start to latest end) span multiple attempts and are not included at the attempt level.
 - **No Control Metrics**: Control loop decisions (error bands, cost bands, limits) apply at the user+site level and are tracked in PelicanLimit ads.
 - **Rate Statistics**: Only computed for successful attempts; failures typically have zero or minimal bytes transferred.
+
+# PelicanSandbox: Validation Attributes
+
+`PelicanSandbox` ads (one per input sandbox seen in transfer history) carry these attributes when at least one of the sandbox's objects is an input of an idle job checked in the last validation cycle. See [Input validation](../README.md#input-validation).
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `ValidationState` | String | Most severe state among the sandbox's checked objects: `not-found`, `denied`, `error`, `pending`, `unknown`, `ok` (most to least severe) |
+| `ValidationObjectsChecked` | Integer | Number of the sandbox's objects with a state |
+| `ValidationCheckedAt` | Integer | Unix time the check behind `ValidationState` started |
+| `ValidationError` | String | `<url>: <detail>` for the object behind `ValidationState`; absent when it is `ok` |
+
+States:
+
+| State | Meaning |
+|-------|---------|
+| `ok` | The object server returned the first byte |
+| `not-found` | The object server returned 404, or the director reported that no origin has the object |
+| `denied` | The object server refused the job's credential, or the credential's issuer or scopes cannot cover the object |
+| `error` | The last check failed transiently (timeout, 5xx, unreachable, other director error); retried |
+| `pending` | Not yet checked (rate limited), or a fresh check is needed |
+| `unknown` | Not decidable: no readable credential, credential expired, or object reads disabled |
+
+# PelicanSandboxValidation ClassAd Attributes
+
+One ad per schedd summarizing input validation.
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `MyType` | String | Always `"PelicanSandboxValidation"` |
+| `Name` | String | `pelican-sandbox-validation@<schedd>` |
+| `ScheddName` | String | Schedd the daemon manages |
+| `DaemonStartTime` | Integer | Unix time the daemon started |
+| `ValidationMode` | String | `off`, `observing` or `enforcing` |
+| `ValidationProbe` | Boolean | Whether 1-byte object reads are made |
+| `ValidationRequestRate` | Float | Configured outbound requests per second |
+| `ValidationLastCycle` | Integer | Unix time of the last validation cycle |
+| `ValidationJobsEvaluated` | Integer | Idle jobs with Pelican inputs in the last cycle |
+| `ValidationJobsReady` | Integer | Of those, jobs whose every Pelican input is `ok` |
+| `ValidationJobsNotReady` | Integer | Jobs with an input that justifies a hold |
+| `ValidationJobsUnknown` | Integer | The rest |
+| `ValidationWouldHoldNotFound` | Integer | Last cycle: jobs justifying a hold for a missing object (held or not, per mode and hold limit) |
+| `ValidationWouldHoldDenied` | Integer | Last cycle: jobs justifying a hold for a credential that cannot read an object |
+| `ValidationInputsOK` | Integer | Last cycle: job inputs in state `ok` |
+| `ValidationInputsNotFound` | Integer | Last cycle: job inputs in state `not-found` (holdable for that job) |
+| `ValidationInputsDenied` | Integer | Last cycle: job inputs in state `denied` |
+| `ValidationInputsError` | Integer | Last cycle: job inputs in state `error` |
+| `ValidationInputsPending` | Integer | Last cycle: job inputs in state `pending` |
+| `ValidationInputsUnknown` | Integer | Last cycle: job inputs in state `unknown` |
+| `ValidationHeldTotal` | Integer | Jobs held since daemon start |
+| `ValidationHoldFailuresTotal` | Integer | Failed hold calls since daemon start |
+| `ValidationDirectorQueriesTotal` | Integer | Director lookups since daemon start |
+| `ValidationProbesTotal` | Integer | 1-byte object reads since daemon start |
+| `ValidationRateLimitedTotal` | Integer | Checks deferred by the request rate since daemon start |
+| `ValidationTransientErrorsTotal` | Integer | Checks that ended in a transient failure since daemon start |

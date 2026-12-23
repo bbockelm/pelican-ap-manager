@@ -220,6 +220,7 @@ func run() error {
 		// flipping to observing, or retiring a rule, should not need a restart.
 		svc.SetEnforcement(newCfg.EnforcementMode)
 		svc.SetLimitLease(newCfg.LimitLease)
+		svc.ReconfigureSandbox(newCfg.SandboxValidation)
 		if newCfg.LimitLeaseWarning != "" {
 			log.Warnf(htcondorlogging.DestinationGeneral, "%s", newCfg.LimitLeaseWarning)
 		}
@@ -400,6 +401,7 @@ func buildService(cfg *config.Config, log *htcondorlogging.Logger, oneshot bool)
 		cfg.EpochLookback, cfg.StatsWindow, tracker, jobMirror, cfg.JobMirrorPath,
 		director.New(cfg.DirectorCacheTTL), log, cfg.InfoPath, cfg.ScheddName, cfg.SiteAttribute, oneshot)
 	svc.SetStateStore(stateStore, stateDesc)
+	svc.SetSandboxChecker(daemon.NewSandboxChecker(cfg.SandboxValidation, condorClient, log), cfg.SandboxValidation)
 	return svc, nil
 }
 

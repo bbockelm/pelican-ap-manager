@@ -32,6 +32,15 @@ type JobInfo struct {
 	GlobalJobID         string
 	JobStatus           int64
 	EnteredCurrentState int64
+	// QDate is the submission time (Unix seconds).
+	QDate int64
+	// OAuthServicesNeeded lists the job's OAuth credentials.
+	OAuthServicesNeeded string
+	// ContainerImage may be a Pelican URL transferred like an input.
+	ContainerImage string
+	// LastHoldReason survives a release; it tells whether pelican-man held
+	// the job before.
+	LastHoldReason string
 }
 
 // Mirror maintains an in-memory snapshot of the schedd job queue.
@@ -62,6 +71,10 @@ var defaultProjection = []string{
 	"GlobalJobId",
 	"JobStatus",
 	"EnteredCurrentStatus",
+	"QDate",
+	"OAuthServicesNeeded",
+	"ContainerImage",
+	"LastHoldReason",
 }
 
 // NewMirror constructs a mirror using the job queue log when available; otherwise it falls back to schedd polling.
@@ -203,6 +216,10 @@ func jobInfoFromAd(ad *classad.ClassAd) (Key, JobInfo, bool) {
 	globalJobID, _ := ad.EvaluateAttrString("GlobalJobId")
 	jobStatus, _ := ad.EvaluateAttrInt("JobStatus")
 	enteredCurrent, _ := ad.EvaluateAttrInt("EnteredCurrentStatus")
+	qdate, _ := ad.EvaluateAttrInt("QDate")
+	oauthServices, _ := ad.EvaluateAttrString("OAuthServicesNeeded")
+	containerImage, _ := ad.EvaluateAttrString("ContainerImage")
+	lastHoldReason, _ := ad.EvaluateAttrString("LastHoldReason")
 
 	info := JobInfo{
 		Owner:               owner,
@@ -215,6 +232,10 @@ func jobInfoFromAd(ad *classad.ClassAd) (Key, JobInfo, bool) {
 		GlobalJobID:         globalJobID,
 		JobStatus:           jobStatus,
 		EnteredCurrentState: enteredCurrent,
+		QDate:               qdate,
+		OAuthServicesNeeded: oauthServices,
+		ContainerImage:      containerImage,
+		LastHoldReason:      lastHoldReason,
 	}
 
 	return Key{ClusterID: cluster, ProcID: proc}, info, true
