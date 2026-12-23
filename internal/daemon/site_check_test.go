@@ -114,7 +114,7 @@ func TestStaticLimitAdCarriesExpressionAndWarning(t *testing.T) {
 	svc.checkSiteRules()
 
 	byRule := map[string]map[string]any{}
-	for _, ad := range svc.buildStaticLimitAds(nil) {
+	for _, ad := range svc.buildStaticLimitAds() {
 		byRule[ad["RuleName"].(string)] = ad
 	}
 	if got, want := byRule["ucsd"]["StaticLimitExpression"], `(TARGET.GLIDEIN_ResourceName =?= "UCSD")`; got != want {

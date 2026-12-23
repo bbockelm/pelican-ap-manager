@@ -95,6 +95,12 @@ type Service struct {
 	siteCheckKey  string
 	siteCheckedAt time.Time
 
+	// limitInitErr is why the limit manager could not be built, and
+	// uninstalledStatic the static rules that therefore have no limit; both
+	// published on the static ads. Touched only from the advertise cycle.
+	limitInitErr      string
+	uninstalledStatic []ratelimit.Rule
+
 	ruleMu sync.RWMutex
 }
 
@@ -206,10 +212,11 @@ func (s *Service) Run(ctx context.Context) error {
 	// the poll or advertise interval. It used to ride the advertise cycle, which
 	// at the default settings is exactly as long as the lease -- so limits
 	// lapsed and were reinstalled every minute, leaving gaps in enforcement that
-	// nothing reported. Whatever the operator sets the other intervals to, the
-	// lease is now refreshed three times over before it can run out.
+	// nothing reported. The timer only checks; a limit is rewritten when two
+	// thirds of its lease have passed.
 	renewTicker := s.startLimitRenewal(ctx)
 	defer renewTicker.Stop()
+	renewEvery := s.renewalInterval()
 
 	// When the mirror tails the archives it can say that a record has landed, so
 	// the loop need not sit out the rest of its poll interval to notice. At the
@@ -236,6 +243,11 @@ func (s *Service) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			s.Println("pelican-man shutting down")
+			if s.limitMgr != nil {
+				releaseCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				s.limitMgr.releaseAll(releaseCtx)
+				cancel()
+			}
 			return nil
 		case <-pollTicker.C:
 			pending = false
@@ -251,6 +263,12 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 		case <-advTicker.C:
 			s.advertiseOnce()
+			// A reconfigure can change the lease.
+			if iv := s.renewalInterval(); iv != renewEvery {
+				renewEvery = iv
+				renewTicker.Reset(iv)
+				s.Printf("limit lease now %s; checking renewals every %s", s.limitLease(), iv)
+			}
 		case <-renewTicker.C:
 			s.renewLimitLeases(ctx)
 		}
@@ -263,20 +281,17 @@ func (s *Service) Run(ctx context.Context) error {
 // answer and matches what the manager will choose.
 func (s *Service) startLimitRenewal(ctx context.Context) *time.Ticker {
 	interval := s.renewalInterval()
-	s.Printf("renewing schedd limit leases every %s", interval)
+	lease := s.limitLease()
+	if lease <= 0 {
+		lease = defaultLimitLease
+	}
+	s.Printf("schedd limit lease %s, renewed after %s (checked every %s)", lease, lease*2/3, interval)
 	return time.NewTicker(interval)
 }
 
 // renewalInterval mirrors limitManager.renewalInterval for the configured lease.
 func (s *Service) renewalInterval() time.Duration {
-	lease := s.limitLease()
-	if lease <= 0 {
-		lease = defaultLimitLease
-	}
-	if iv := lease / 3; iv >= time.Second {
-		return iv
-	}
-	return time.Second
+	return renewalTick(s.limitLease())
 }
 
 // renewLimitLeases refreshes the lease on the limits already installed. It does
@@ -721,19 +736,31 @@ func (s *Service) ruleStore() store.RuleStore {
 // see what the controller concluded, and so a restart re-adopts those
 // conclusions instead of starting from nothing.
 func (s *Service) updateScheddLimits() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
 	if s.limitMgr == nil {
 		if err := s.ensureLimitManager(); err != nil {
-			s.Printf("limit manager init error: %v", err)
+			reason := shortReason(err)
+			if reason != s.limitInitErr {
+				s.logger.Errorf(htcondorlogging.DestinationGeneral,
+					"cannot manage startup limits: %s; no limits are installed", reason)
+			}
+			s.limitInitErr = reason
+			s.uninstalledStatic = nil
+			for _, r := range s.enforcement().Installable(s.storedRules(ctx), time.Now()) {
+				if r.Origin == ratelimit.OriginStatic {
+					s.uninstalledStatic = append(s.uninstalledStatic, r)
+				}
+			}
 			return
 		}
+		s.limitInitErr, s.uninstalledStatic = "", nil
 	}
 
 	if s.limitMgr == nil {
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 
 	mode := s.enforcement()
 	rules := s.storedRules(ctx)
@@ -758,6 +785,9 @@ func (s *Service) updateScheddLimits() {
 
 	installable := mode.Installable(rules, time.Now())
 
+	if lease := s.limitLease(); lease > 0 {
+		s.limitMgr.setLease(lease)
+	}
 	if err := s.limitMgr.reconcile(ctx, installable); err != nil {
 		s.Printf("limit update error: %v", err)
 	}
@@ -1115,7 +1145,7 @@ func (s *Service) buildLimitAds() []map[string]any {
 	// A static rule also need not be (user, site)-shaped at all -- user=alice
 	// with no site is the common case -- so its ad is keyed by the rule rather
 	// than by a pair it may not have.
-	staticAds := s.buildStaticLimitAds(pairs)
+	staticAds := s.buildStaticLimitAds()
 
 	if len(pairs) == 0 {
 		return staticAds
@@ -2059,21 +2089,28 @@ func (s *Service) toHistoryEntries(transfers []stats.ProcessedTransfer) []state.
 	return out
 }
 
-// buildStaticLimitAds publishes one PelicanLimit ad per static limit installed
-// in the schedd.
+// buildStaticLimitAds publishes one PelicanLimit ad per static rule that
+// should be installed, whether or not the schedd accepted it.
 //
 // These carry Origin = "static" and are named after the rule, so a reader can
-// tell the operator's own policy from the control loop's conclusions. Rules
-// whose (user, site) pair already has an observation ad are skipped: that ad
-// describes the same limit and carries the traffic alongside it, and publishing
-// both would double-count the pair in anything that sums over the ads.
-//
-// covered is the set of pairs that will get an observation ad in this cycle.
-func (s *Service) buildStaticLimitAds(covered map[UserSitePair]struct{}) []map[string]any {
-	if s.limitMgr == nil {
-		return nil
+// tell the operator's own policy from the control loop's conclusions. A rule
+// whose (user, site) pair also has an observation ad still gets one: the
+// observation ad carries the traffic, this one the rule and its limit.
+func (s *Service) buildStaticLimitAds() []map[string]any {
+	var installed []installedLimit
+	if s.limitMgr != nil {
+		installed = s.limitMgr.installedLimits()
+	} else {
+		for _, r := range s.uninstalledStatic {
+			installed = append(installed, installedLimit{
+				rule:       r,
+				rateCount:  r.RateCount,
+				rateWindow: r.Window(),
+				expression: r.ClassAdExpression(s.siteAttribute),
+				err:        s.limitInitErr,
+			})
+		}
 	}
-	installed := s.limitMgr.installedLimits()
 	if len(installed) == 0 {
 		return nil
 	}
@@ -2083,12 +2120,6 @@ func (s *Service) buildStaticLimitAds(covered map[UserSitePair]struct{}) []map[s
 	for _, lim := range installed {
 		if lim.rule.Origin != ratelimit.OriginStatic {
 			continue // the control loop's own limits are reported on the pair ad
-		}
-		pair := UserSitePair{User: lim.rule.User, Site: lim.rule.Site}
-		if pair.User != "" && pair.Site != "" {
-			if _, ok := covered[pair]; ok {
-				continue
-			}
 		}
 
 		name := s.staticLimitAdName(lim.rule.Name)
@@ -2109,13 +2140,18 @@ func (s *Service) buildStaticLimitAds(covered map[UserSitePair]struct{}) []map[s
 			// What the schedd is enforcing.
 			"StaticRateLimit":   lim.rateCount,
 			"StaticRateWindow":  int(lim.rateWindow.Seconds()),
-			"StaticLimitActive": true,
-			"StaticLimitUUID":   lim.uuid,
+			"StaticLimitActive": lim.active,
 
 			// What it has done.
 			"StaticLimitHitCount":    lim.hitCount,
 			"StaticLimitJobsSkipped": lim.jobsSkipped,
 			"StaticLimitExpression":  lim.expression,
+		}
+		if lim.uuid != "" {
+			ad["StaticLimitUUID"] = lim.uuid
+		}
+		if lim.err != "" {
+			ad["StaticLimitError"] = lim.err
 		}
 		if w := s.siteWarnings[lim.rule.Name]; w != "" {
 			ad["StaticLimitWarning"] = w

@@ -40,9 +40,11 @@ const (
 // SYSTEM_JOB_MACHINE_ATTRS, and PELICAN_MANAGER_SITE_ATTRIBUTE names the
 // job-ad copy, as the shipped configuration does.
 //
-// Every create-or-renew of a startup limit refills its token bucket in the
-// schedd, so the advertise interval and lease are set long enough that no
-// rewrite happens during the observation.
+// Every create-or-renew of a startup limit refills its token bucket in some
+// schedds. pelican-man rewrites a limit only when its rule changes or its
+// lease is due, so with the lease taken from STARTUP_LIMIT_MAX_EXPIRATION no
+// rewrite happens during the observation, though the daemon reconciles every
+// few seconds. The test checks that the limit's expiry did not move.
 func TestStaticLimitThrottlesStarts(t *testing.T) {
 	requireCondorMaster(t)
 	if os.Geteuid() == 0 {
@@ -108,7 +110,7 @@ func TestStaticLimitThrottlesStarts(t *testing.T) {
 			cluster := submitThrottleJobs(t, pool, sc.inputs)
 			starts := observeStarts(t, pool, cluster, submitted)
 
-			assertThrottled(t, pool, sc.limitName, starts)
+			assertThrottled(t, pool, limit, starts)
 		})
 	}
 }
@@ -157,10 +159,11 @@ func startThrottlePool(t *testing.T, rules map[string]string) *throttlePool {
 		// As shipped in packaging/99-pelican-manager.conf.
 		"PELICAN_MANAGER_SITE_ATTRIBUTE":   "MachineAttrGLIDEIN_ResourceName0",
 		"PELICAN_MANAGER_ENFORCEMENT_MODE": "observing",
-		// No limit rewrite during the observation; see the test comment.
-		"PELICAN_MANAGER_ADVERTISE_INTERVAL": "10m",
-		"PELICAN_MANAGER_LIMIT_LEASE":        "10m",
-		"STARTUP_LIMIT_MAX_EXPIRATION":       "1800",
+		// The lease, and so the renewal at two thirds of it, comes from the
+		// schedd's ceiling; the mini pool's own PELICAN_MANAGER_LIMIT_LEASE
+		// is cleared.
+		"STARTUP_LIMIT_MAX_EXPIRATION": "1800",
+		"PELICAN_MANAGER_LIMIT_LEASE":  "",
 		// Serves osdf:// and pelican:// inputs without a network.
 		"FILETRANSFER_PLUGINS": pluginPath,
 	}
@@ -444,8 +447,9 @@ func queryStarts(t *testing.T, pool *throttlePool, cluster int64) []jobStart {
 
 // assertThrottled checks the starts against the token bucket and the schedd's
 // counters for the limit.
-func assertThrottled(t *testing.T, pool *throttlePool, limitName string, starts []jobStart) {
+func assertThrottled(t *testing.T, pool *throttlePool, installed *htcondor.StartupLimit, starts []jobStart) {
 	t.Helper()
+	limitName := installed.Name
 
 	// The bucket starts full and refills at rate/window. Starts are recorded
 	// at whole seconds, so one more refill is allowed for rounding.
@@ -477,6 +481,14 @@ func assertThrottled(t *testing.T, pool *throttlePool, limitName string, starts 
 	}
 	t.Logf("schedd counters for %s: allowed=%d skipped=%d matches_ignored=%d expression=%s",
 		limit.Name, limit.JobsAllowed, limit.JobsSkipped, limit.MatchesIgnored, limit.Expression)
+	// A rewrite moves the expiry; the lease is far from due.
+	if limit.ExpiresAt != installed.ExpiresAt {
+		t.Errorf("limit %s was rewritten during the observation: ExpiresAt moved from %d to %d",
+			limitName, installed.ExpiresAt, limit.ExpiresAt)
+	}
+	if lease := time.Until(time.Unix(limit.ExpiresAt, 0)); lease < 20*time.Minute {
+		t.Errorf("limit %s expires in %s; want the lease from STARTUP_LIMIT_MAX_EXPIRATION (30m)", limitName, lease.Truncate(time.Second))
+	}
 	if limit.JobsAllowed == 0 {
 		t.Errorf("limit %s allowed no jobs: its expression matched none of them", limitName)
 	}
@@ -504,14 +516,16 @@ func assertLimitMonitoring(t *testing.T, pool *throttlePool, throttled *htcondor
 	for time.Now().Before(deadline) && len(ads) < 2 {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		found, _, err := collector.QueryAdsWithOptions(ctx, "PelicanLimit", `Origin == "static"`,
-			&htcondor.QueryOptions{Limit: -1, Projection: []string{"RuleName", "StaticLimitExpression", "StaticLimitWarning"}})
+			&htcondor.QueryOptions{Limit: -1, Projection: []string{"RuleName", "StaticLimitExpression", "StaticLimitWarning", "StaticLimitActive", "StaticLimitError"}})
 		cancel()
 		if err == nil {
 			for _, ad := range found {
 				name, _ := ad.EvaluateAttrString("RuleName")
 				expr, _ := ad.EvaluateAttrString("StaticLimitExpression")
 				warning, _ := ad.EvaluateAttrString("StaticLimitWarning")
-				ads[name] = map[string]string{"expr": expr, "warning": warning}
+				active, _ := ad.EvaluateAttrBool("StaticLimitActive")
+				limitErr, _ := ad.EvaluateAttrString("StaticLimitError")
+				ads[name] = map[string]string{"expr": expr, "warning": warning, "active": fmt.Sprint(active), "error": limitErr}
 			}
 		}
 		if len(ads) < 2 {
@@ -525,6 +539,12 @@ func assertLimitMonitoring(t *testing.T, pool *throttlePool, throttled *htcondor
 	}
 	if !strings.Contains(throttled.Expression, "TARGET.GLIDEIN_ResourceName") {
 		t.Errorf("installed expression %q does not test the machine attribute GLIDEIN_ResourceName", throttled.Expression)
+	}
+	for _, name := range []string{"throttled", "nowhere"} {
+		if ads[name]["active"] != "true" || ads[name]["error"] != "" {
+			t.Errorf("%s: StaticLimitActive = %s, StaticLimitError = %q; want an installed limit",
+				name, ads[name]["active"], ads[name]["error"])
+		}
 	}
 	if w := ads["throttled"]["warning"]; w != "" {
 		t.Errorf("throttled matches the pool's machines but its ad warns %q", w)

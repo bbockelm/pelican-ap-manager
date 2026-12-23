@@ -291,7 +291,7 @@ reading history from htcondordb auto (jobs: history, transfers: epoch_history)
 rate rule store: htcondordb <...> table pelican_rate_rules
 loading state from htcondordb <...> table pelican_manager_state
 initialized limit manager for schedd <name>
-renewing schedd limit leases every 20s
+schedd limit lease 5m0s, renewed after 3m20s (checked every 25s)
 ```
 
 If instead you see *"history mirror unavailable"*, it fell back to the schedd —
@@ -390,16 +390,17 @@ the controller has classified.
 
 ## 9. Backing out
 
-Rate limits are **leases**, renewed every ~20 seconds and expiring within a
-minute. So the fastest way to lift everything the manager installed is to stop
-the manager:
+Rate limits are **leases**. The fastest way to lift everything the manager
+installed is to stop the manager:
 
 ```bash
 sudo condor_off -daemon PELICAN_MANAGER
 ```
 
-Within about a minute the schedd stops applying its limits. Nothing is left
-behind that needs cleaning up — that is what the lease is for.
+On shutdown it rewrites its limits with a one-second lease, so the schedd stops
+applying them at once. A manager that is killed instead leaves them until their
+lease (`STARTUP_LIMIT_MAX_EXPIRATION`) runs out. Nothing is left behind that
+needs cleaning up.
 
 To go back to publishing without enforcing, set
 `PELICAN_MANAGER_ENFORCEMENT_MODE = observing` and reconfigure; the dynamic

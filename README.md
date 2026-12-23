@@ -226,21 +226,25 @@ user=* rate=500 window=60s
 
 ### Limits are leases, not settings
 
-A rule you declare is permanent; the schedd limit derived from it is not. Every limit `pelican-man` installs carries a short lease — 60 seconds by default — and the daemon renews it on every poll cycle.
+A rule you declare is permanent; the schedd limit derived from it is not. Every limit `pelican-man` installs carries a lease equal to the schedd's `STARTUP_LIMIT_MAX_EXPIRATION` (5 minutes by default), read from the local HTCondor configuration, and is renewed at two thirds of it. A limit is rewritten only for a renewal or a change to its rule; reconciling an unchanged rule does not touch the schedd.
 
-That is deliberate. These limits exist only because `pelican-man` decided they should, and it is the only thing that can decide they should not. If it dies, a lease means whatever it was throttling returns to full rate within about a minute, rather than staying throttled until somebody notices an unexplained limit in the schedd.
+That is deliberate. These limits exist only because `pelican-man` decided they should, and it is the only thing that can decide they should not. On a clean shutdown it releases its limits; if it dies, they lapse within one lease rather than staying until somebody notices an unexplained limit in the schedd.
 
-This pairs with `DC_DAEMON_LIST`. A daemon that *hangs* rather than crashes stops sending `DC_CHILDALIVE`, so `condor_master` kills it — and a killed daemon stops renewing, so its limits lapse on schedule. Without that supervision a wedged daemon would sit there indefinitely; with it, the two mechanisms together bound how long a stuck manager can keep throttling an access point.
+This pairs with `DC_DAEMON_LIST`. A daemon that *hangs* rather than crashes stops sending `DC_CHILDALIVE`, so `condor_master` kills it — and a killed daemon stops renewing, so its limits lapse on schedule.
+
+Schedds that refill a limit's token bucket on renewal over-admit by up to `rate` jobs per renewal. To make that negligible, raise `STARTUP_LIMIT_MAX_EXPIRATION` on the schedd:
 
 ```
-PELICAN_MANAGER_LIMIT_LEASE = 60s
+STARTUP_LIMIT_MAX_EXPIRATION = 21600   # 6h lease, renewed every 4h
 ```
 
-Renewal runs on its own timer, at a third of the lease, so two consecutive failures — a schedd restart, a dropped connection — still leave a third of the lease to recover in. It is deliberately independent of the poll and advertise intervals: whatever you set those to, a healthy daemon's limits do not lapse.
+A crashed `pelican-man` then leaves its limits in force for up to that long.
 
-One constraint: the schedd clamps any requested lease to `STARTUP_LIMIT_MAX_EXPIRATION` (5 minutes by default) and does so silently, so raising this above that gets you the schedd's maximum rather than what you asked for. The daemon reads that knob at startup and warns if the two disagree.
+`PELICAN_MANAGER_LIMIT_LEASE` shortens the lease; a value above `STARTUP_LIMIT_MAX_EXPIRATION` is capped to it, with a warning.
 
-A lapsed limit is not fatal — the next cycle reinstalls it — but the gap is real, and nothing reports it, which is why the renewal interval is derived from the lease rather than configured separately.
+### When the schedd refuses a limit
+
+`CREATE_STARTUP_LIMIT` needs `ADMINISTRATOR` authorization on the schedd, and an older schedd lacks the command. A limit the schedd refuses is logged at error level once per distinct reason, published as `StaticLimitActive = false` with the reason in `StaticLimitError`, and shown as `FAILED` by `pelican-man -rules`.
 
 ### Where rules live
 
@@ -359,7 +363,7 @@ All settings come from HTCondor configuration macros, resolved the same way `con
 | `PELICAN_MANAGER_RULE_STORE_PATH` | `$(SPOOL)/pelican_rate_rules.json` | JSON rule store. |
 | `PELICAN_MANAGER_RULE_DB_ADDRESS` | — | htcondordb address (`auto`, an address-file path, or `host:port`); overrides the JSON store. |
 | `PELICAN_MANAGER_RULE_DB_TABLE` | `pelican_rate_rules` | Table name in htcondordb. |
-| `PELICAN_MANAGER_LIMIT_LEASE` | `60s` | How long an installed limit survives without renewal. Must exceed the poll interval; capped by the schedd's `STARTUP_LIMIT_MAX_EXPIRATION`. |
+| `PELICAN_MANAGER_LIMIT_LEASE` | `STARTUP_LIMIT_MAX_EXPIRATION` | How long an installed limit survives without renewal; renewed at two thirds of it. Capped by the schedd's `STARTUP_LIMIT_MAX_EXPIRATION`. |
 
 ### Polling and aggregation
 
@@ -467,7 +471,7 @@ Check `DC_DAEMON_LIST` includes it, and read the daemon's own account of how it 
 `pelican-web` must be in `DAEMON_LIST` and `DC_DAEMON_LIST`; `pelican-man` serves no HTTP. Check `PelicanWebLog` and that `PELICAN_REGISTRATION_SOCKET` is on a short path — a Unix socket path is capped at ~104 bytes.
 
 **Limits appear and disappear.**
-The lease is not being renewed. Renewal runs on its own timer at a third of `PELICAN_MANAGER_LIMIT_LEASE`, independent of the poll and advertise intervals, so on a healthy daemon this should not happen — look for what is stopping the renewal from reaching the schedd (`limit lease renewal error` in the log), or for `condor_master` killing and restarting the daemon. A limit that lapses is reinstalled on the next cycle, so the symptom is intermittent enforcement rather than none.
+The lease is not being renewed. Renewal runs on its own timer at two thirds of the lease, independent of the poll and advertise intervals, so on a healthy daemon this should not happen — look for `refused the update of limit` in the log, or for `condor_master` killing and restarting the daemon. A limit that lapses is reinstalled on the next cycle, so the symptom is intermittent enforcement rather than none.
 
 **Limits exist but nothing is throttled.**
 A rule with `rate=0` counts without blocking, by design — `pelican-man -limits` shows those as `monitor only`. Otherwise check the `SKIPPED` column: if it is 0 and `LAST HIT` is `never`, the rule's expression is not matching the jobs you expect. The expression is printed alongside it.

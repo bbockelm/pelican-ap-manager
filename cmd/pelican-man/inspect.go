@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -197,6 +198,7 @@ func reportRules(ctx context.Context, condorCfg *condorconfig.Config, w io.Write
 	}
 
 	now := time.Now()
+	refused, infoErr := refusedStaticRules(cfg.InfoPath)
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "NAME\tORIGIN\tRATE\tSELECTOR\tSTATUS\tNOTE")
 	for _, r := range rules {
@@ -204,14 +206,29 @@ func reportRules(ctx context.Context, condorCfg *condorconfig.Config, w io.Write
 		if r.RateCount == 0 {
 			rate = "monitor only"
 		}
+		status := ruleStatus(r, mode, now)
+		if _, ok := refused[r.Name]; ok && status == statusEnforced {
+			status = statusFailed
+		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Name, r.Origin, rate, selectorOf(r), ruleStatus(r, mode, now), r.Note)
+			r.Name, r.Origin, rate, selectorOf(r), status, r.Note)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 
-	out.printf("\n%q means the rule is installed in the schedd; run -limits to confirm.\n", statusEnforced)
+	out.printf("\n%q means the rule should be installed in the schedd; run -limits to confirm.\n", statusEnforced)
+	if infoErr != nil {
+		out.printf("Install errors unknown: %v\n", infoErr)
+	}
+	if len(refused) > 0 {
+		out.printf("\nNot installed (from %s):\n", cfg.InfoPath)
+		for _, r := range rules {
+			if reason, ok := refused[r.Name]; ok {
+				out.printf("  %s: %s\n", r.Name, reason)
+			}
+		}
+	}
 	if mode == ratelimit.ModeObserving {
 		out.printf("Observing mode withholds dynamic rules; set PELICAN_MANAGER_ENFORCEMENT_MODE = enforcing to apply them.\n")
 	}
@@ -261,8 +278,42 @@ func reportSiteWarnings(ctx context.Context, out *report, cfg *config.Config, ru
 	}
 }
 
+// refusedStaticRules reads the daemon's info file for static rules whose
+// limit is not installed (StaticLimitActive = false), keyed by rule name, with
+// StaticLimitError as the value.
+func refusedStaticRules(path string) (map[string]string, error) {
+	if path == "" {
+		return nil, fmt.Errorf("PELICAN_MANAGER_INFO_PATH is not set")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var ads []map[string]any
+	if err := json.Unmarshal(data, &ads); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	refused := map[string]string{}
+	for _, ad := range ads {
+		if ad["MyType"] != "PelicanLimit" || ad["Origin"] != string(ratelimit.OriginStatic) {
+			continue
+		}
+		if active, ok := ad["StaticLimitActive"].(bool); !ok || active {
+			continue
+		}
+		name, _ := ad["RuleName"].(string)
+		reason, _ := ad["StaticLimitError"].(string)
+		if reason == "" {
+			reason = "not installed"
+		}
+		refused[name] = reason
+	}
+	return refused, nil
+}
+
 // Status words used by reportRules.
 const (
+	statusFailed   = "FAILED"
 	statusEnforced = "enforced"
 	statusObserved = "observed"
 	statusDisabled = "disabled"

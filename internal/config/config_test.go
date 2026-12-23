@@ -249,6 +249,30 @@ func TestPollIntervalNoLongerAffectsTheLease(t *testing.T) {
 	}
 }
 
+// TestLeaseFollowsTheScheddCeiling: the lease is STARTUP_LIMIT_MAX_EXPIRATION,
+// the schedd's default when unset, and PELICAN_MANAGER_LIMIT_LEASE only
+// shortens it.
+func TestLeaseFollowsTheScheddCeiling(t *testing.T) {
+	cases := []struct {
+		macros map[string]string
+		want   time.Duration
+	}{
+		{nil, 5 * time.Minute},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "21600"}, 6 * time.Hour},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "21600", "PELICAN_MANAGER_LIMIT_LEASE": "1h"}, time.Hour},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "300", "PELICAN_MANAGER_LIMIT_LEASE": "10m"}, 5 * time.Minute},
+	}
+	for _, tc := range cases {
+		cfg, err := LoadFrom(newCondorConfig(t, tc.macros))
+		if err != nil {
+			t.Fatalf("LoadFrom(%v): %v", tc.macros, err)
+		}
+		if cfg.LimitLease != tc.want {
+			t.Errorf("%v: LimitLease = %v, want %v", tc.macros, cfg.LimitLease, tc.want)
+		}
+	}
+}
+
 // TestStateDBFollowsTheRuleDB: one htcondordb is the common case, so a site
 // that already put its rules there should not have to name the same address
 // twice.

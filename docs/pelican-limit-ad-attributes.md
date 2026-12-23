@@ -15,8 +15,10 @@ This document describes all attributes published in `PelicanLimit` ClassAds gene
   rather than by pair — a static rule need not name both a user and a site, and
   often names only one.
 
-A static rule whose (User, Site) pair already has an observation ad is not
-published twice: that ad describes the same limit alongside the traffic.
+Every static rule the daemon should install gets a static limit ad, including
+one whose (User, Site) pair also has an observation ad: the observation ad
+carries the traffic, the static ad the rule and its limit. Sum traffic over
+ads without `Origin = "static"`.
 
 ## Static limit attributes
 
@@ -32,8 +34,9 @@ Published only on ads with `Origin = "static"`.
 | `RuleNote` | String | The rule's note, when it has one. |
 | `StaticRateLimit` | Integer | Jobs permitted per window. |
 | `StaticRateWindow` | Integer (seconds) | The rate window. |
-| `StaticLimitActive` | Boolean | Whether the limit is installed in the schedd. |
-| `StaticLimitUUID` | String | The schedd's identifier for the installed limit. |
+| `StaticLimitActive` | Boolean | Whether the schedd accepted the limit. `false` when it refused `CREATE_STARTUP_LIMIT` or its limits cannot be read. |
+| `StaticLimitError` | String | Why the last create or renewal failed, e.g. an authorization failure (the command needs `ADMINISTRATOR`), a rejected expression, or a schedd without startup limits; absent when it succeeded. Can be set while `StaticLimitActive` is `true`: an installed limit whose renewal failed. |
+| `StaticLimitUUID` | String | The schedd's identifier for the installed limit; absent when it is not installed. |
 | `StaticLimitHitCount` | Integer | Jobs this limit has matched. |
 | `StaticLimitJobsSkipped` | Integer | Jobs this limit has held back. |
 | `StaticLimitLastHit` | Integer (Unix timestamp) | When it last held a job back; absent if never. |
