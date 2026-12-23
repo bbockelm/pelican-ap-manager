@@ -29,7 +29,7 @@ Download the archive for your platform from the [releases page](https://github.c
 tar -xzf pelican-ap-manager_<version>_linux_amd64.tar.gz --strip-components=1 -C /usr
 ```
 
-That puts `pelican-man` and `pelican-web` in `/usr/sbin` — where `condor_master` expects to find daemons — and the docs plus a ready-made drop-in configuration under `/usr/share/doc/pelican-ap-manager/`.
+That puts `pelican-man` and `pelican-web` in `/usr/sbin` — where `condor_master` expects to find daemons — the [shadow hook](#shadow-hook) in `/usr/libexec/pelican-ap-manager/`, and the docs plus a ready-made drop-in configuration under `/usr/share/doc/pelican-ap-manager/`.
 
 Verify, and check the checksums against `SHA256SUMS.txt` from the same release:
 
@@ -437,12 +437,14 @@ Credentials are read from HTCondor's OAuth credential directory, `$(SEC_CREDENTI
 
 It also adds `PelicanHookStatus` (`ok`, `partial`, `failed`, `denied`, `unknown-job`, `unavailable` or `error`), `PelicanHookMessage`, `PelicanHookSandbox` (`ready`, `not-ready` or `unknown`), `PelicanHookLocationSource`, `PelicanHookCachesChosen`, `PelicanHookPrestage`, `PelicanHookCacheMismatches`, `PelicanHookChecksumsDropped` and `PelicanHookPinsDropped`. These attributes are in the starter's copy of the job ad (`.job.ad`), not the schedd's.
 
-Install the binary where the job's owner can run it and nobody else can write it:
+The release archive installs it as `/usr/libexec/pelican-ap-manager/pelican-shadow-hook`. From source:
 
 ```bash
 make hook
 install -D -m 0755 bin/pelican-shadow-hook /usr/libexec/pelican-ap-manager/pelican-shadow-hook
 ```
+
+The job's owner must be able to run it, and only root may write it or its directory.
 
 On the access point:
 
