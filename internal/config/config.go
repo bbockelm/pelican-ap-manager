@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
 )
@@ -359,8 +360,9 @@ func LoadFrom(condorCfg *condorconfig.Config) (*Config, error) {
 	// possible. PELICAN_MANAGER_LIMIT_LEASE, when set, only shortens it; a
 	// longer value is clamped by the schedd, so it is clamped here and
 	// reported.
-	maxExp := scheddMaxExpiration(condorCfg)
+	maxExp, maxExpWarning := scheddMaxExpiration(condorCfg)
 	cfg.LimitLease = maxExp
+	cfg.LimitLeaseWarning = maxExpWarning
 	if d, err := parseDurationMacro(condorCfg, macroLimitLease); err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", macroLimitLease, err)
 	} else if d > 0 {
@@ -572,22 +574,56 @@ func readCollectorAddressFile(logDir string) string {
 	return ""
 }
 
-// scheddMaxExpiration reads the schedd's ceiling on a startup limit's lease.
+// scheddMaxExpiration reads the schedd's ceiling on a startup limit's lease,
+// as the schedd would: SCHEDD.STARTUP_LIMIT_MAX_EXPIRATION before the bare
+// name, and the value evaluated as a ClassAd expression (param_integer), so
+// 6*3600 is 21600. Unset means the schedd's built-in default, which is why
+// this returns the default rather than zero: an unset knob still clamps. A
+// value that does not evaluate to a positive number also yields the default,
+// with a warning.
 //
-// It is a plain integer count of seconds, unlike this daemon's own duration
-// macros, because it is HTCondor's setting and follows HTCondor's convention.
-// Unset means the schedd's built-in default, which is why this returns the
-// default rather than zero: an unset knob still clamps.
-func scheddMaxExpiration(cfg *condorconfig.Config) time.Duration {
-	v, ok := cfg.Get(macroScheddLimitMaxExpiration)
+// This is this host's configuration. The schedd may see a different value
+// (not reconfigured yet, a local name prefix); the limit manager schedules
+// renewals from the expiry the schedd actually grants, so a wrong value here
+// costs extra renewals, not lapsed limits.
+func scheddMaxExpiration(cfg *condorconfig.Config) (time.Duration, string) {
+	name := "SCHEDD." + macroScheddLimitMaxExpiration
+	v, ok := cfg.Get(name)
 	if !ok || strings.TrimSpace(v) == "" {
-		return defaultScheddLimitMaxExpiration
+		name = macroScheddLimitMaxExpiration
+		v, ok = cfg.Get(name)
 	}
-	secs, err := strconv.Atoi(strings.TrimSpace(v))
+	v = strings.TrimSpace(v)
+	if !ok || v == "" {
+		return defaultScheddLimitMaxExpiration, ""
+	}
+	secs, err := evalParamInteger(v)
 	if err != nil || secs <= 0 {
-		// A value we cannot read is the schedd's problem to complain about; from
-		// here the safe assumption is that its default applies.
-		return defaultScheddLimitMaxExpiration
+		return defaultScheddLimitMaxExpiration, fmt.Sprintf(
+			"cannot read %s = %q as a positive number of seconds; assuming the schedd default %s",
+			name, v, defaultScheddLimitMaxExpiration)
 	}
-	return time.Duration(secs) * time.Second
+	return time.Duration(secs) * time.Second, ""
+}
+
+// evalParamInteger evaluates a configuration value the way param_integer
+// does: an integer literal, or a ClassAd expression yielding a number (a real
+// is truncated).
+func evalParamInteger(v string) (int64, error) {
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		return n, nil
+	}
+	expr, err := classad.ParseExpr(v)
+	if err != nil {
+		return 0, err
+	}
+	val := expr.Eval(classad.New())
+	switch {
+	case val.IsInteger():
+		return val.IntValue()
+	case val.IsReal():
+		f, err := val.RealValue()
+		return int64(f), err
+	}
+	return 0, fmt.Errorf("%q is not a number", v)
 }

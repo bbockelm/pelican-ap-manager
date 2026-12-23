@@ -18,8 +18,14 @@ import (
 // lines containing a substring.
 func fileLogger(t *testing.T) (*htcondorlogging.Logger, func(string) int) {
 	t.Helper()
+	return fileLoggerLevel(t, "level=ERROR")
+}
+
+// fileLoggerLevel is fileLogger counting lines that contain level instead.
+func fileLoggerLevel(t *testing.T, level string) (*htcondorlogging.Logger, func(string) int) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "log")
-	logger, err := htcondorlogging.New(&htcondorlogging.Config{OutputPath: path, SkipGlobalInstall: true})
+	logger, err := htcondorlogging.New(&htcondorlogging.Config{OutputPath: path, SkipGlobalInstall: true, DefaultLevel: htcondorlogging.VerbosityWarn})
 	if err != nil {
 		t.Fatalf("logger: %v", err)
 	}
@@ -30,7 +36,7 @@ func fileLogger(t *testing.T) (*htcondorlogging.Logger, func(string) int) {
 		}
 		n := 0
 		for _, line := range strings.Split(string(data), "\n") {
-			if strings.Contains(line, "level=ERROR") && strings.Contains(line, sub) {
+			if strings.Contains(line, level) && strings.Contains(line, sub) {
 				n++
 			}
 		}

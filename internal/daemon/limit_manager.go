@@ -90,6 +90,12 @@ type limitManager struct {
 	// disabledReason is why the schedd's limits cannot be read, while
 	// cfg.enabled is false.
 	disabledReason string
+
+	// shortGrant is the warning for a schedd granting shorter leases than
+	// requested, and grantedLease the shortest such grant; empty and zero
+	// otherwise.
+	shortGrant   string
+	grantedLease time.Duration
 }
 
 type limitConfig struct {
@@ -132,10 +138,18 @@ type limitState struct {
 	// one succeeds.
 	pushErr string
 
-	// adoptedExpiry is when the schedd said an adopted limit expires, until
-	// this daemon first rewrites it. lastUpdated says nothing about an adopted
-	// limit's lease.
-	adoptedExpiry time.Time
+	// grantedExpiry is when the schedd says the limit expires, learned by
+	// querying it after each write and on every reconcile; zero until known.
+	// The schedd may grant less than requestedLease (its own
+	// STARTUP_LIMIT_MAX_EXPIRATION), so renewal is scheduled from this too.
+	grantedExpiry time.Time
+
+	// requestedLease is the lease asked for in the last write; zero for an
+	// adopted limit not yet rewritten.
+	requestedLease time.Duration
+
+	// leaseWarning is set when the schedd granted less than requestedLease.
+	leaseWarning string
 }
 
 // limitFailure records a rule whose limit the schedd has not accepted.
@@ -225,7 +239,7 @@ func (m *limitManager) adopt(ctx context.Context) error {
 			expression:  limitInfo.Expression,
 		}
 		if limitInfo.ExpiresAt > 0 {
-			state.adoptedExpiry = time.Unix(limitInfo.ExpiresAt, 0)
+			state.grantedExpiry = time.Unix(limitInfo.ExpiresAt, 0)
 		}
 		m.activeLimits[limitInfo.Name] = state
 
@@ -374,16 +388,65 @@ func (m *limitManager) renewAfter() time.Duration {
 	return lease * 2 / 3
 }
 
-// leaseDue reports whether a limit's lease needs renewing.
+// leaseDue reports whether a limit's lease needs renewing: two thirds of the
+// way from its last write to the earlier of the expiry this daemon requested
+// and the one the schedd granted. This daemon's reading of
+// STARTUP_LIMIT_MAX_EXPIRATION can differ from the schedd's.
 func (m *limitManager) leaseDue(limit *limitState, now time.Time) bool {
-	if !limit.adoptedExpiry.IsZero() {
-		lease := m.cfg.lease
-		if lease <= 0 {
-			lease = defaultLimitLease
+	after := m.renewAfter()
+	if !limit.grantedExpiry.IsZero() {
+		if g := limit.grantedExpiry.Sub(limit.lastUpdated) * 2 / 3; g < after {
+			after = g
 		}
-		return !now.Before(limit.adoptedExpiry.Add(m.renewAfter() - lease))
 	}
-	return now.Sub(limit.lastUpdated) >= m.renewAfter()
+	return !now.Before(limit.lastUpdated.Add(after))
+}
+
+// learnGrant asks the schedd what expiry it granted a limit just written.
+// On failure the next reconcile's query supplies it.
+func (m *limitManager) learnGrant(ctx context.Context, limit *limitState) {
+	limits, err := m.schedd.QueryStartupLimits(ctx, limit.uuid, "")
+	if err != nil || len(limits) == 0 || limits[0].ExpiresAt <= 0 {
+		return
+	}
+	m.noteGrant(limit, time.Unix(limits[0].ExpiresAt, 0))
+}
+
+// grantedLength is the lease the schedd granted at writtenAt. The schedd
+// computes ExpiresAt from whole seconds, so the write time is truncated too.
+func grantedLength(writtenAt, expiry time.Time) time.Duration {
+	return expiry.Sub(writtenAt.Truncate(time.Second))
+}
+
+// grantSlack absorbs the schedd's whole-second ExpiresAt and the round trip.
+const grantSlack = 2 * time.Second
+
+// noteGrant records the expiry the schedd reports for a limit, and warns
+// (once, until grants are whole again) when it is shorter than requested.
+func (m *limitManager) noteGrant(limit *limitState, expiry time.Time) {
+	limit.grantedExpiry = expiry
+	if limit.requestedLease <= 0 {
+		return
+	}
+	granted := grantedLength(limit.lastUpdated, expiry)
+	if granted >= limit.requestedLease-grantSlack {
+		limit.leaseWarning = ""
+		if m.shortGrant != "" && granted >= m.cfg.lease-grantSlack {
+			m.shortGrant = ""
+			m.grantedLease = 0
+		}
+		return
+	}
+	limit.leaseWarning = fmt.Sprintf("schedd granted %s leases, requested %s; set STARTUP_LIMIT_MAX_EXPIRATION for the schedd",
+		granted, limit.requestedLease)
+	if m.shortGrant == "" {
+		m.logger.Warnf(htcondorlogging.DestinationGeneral, "schedd %s granted %s leases, requested %s; set STARTUP_LIMIT_MAX_EXPIRATION for the schedd. Renewing at two thirds of the granted lease.",
+			m.schedd.Name(), granted, limit.requestedLease)
+	}
+	m.shortGrant = limit.leaseWarning
+	if m.grantedLease == 0 || granted < m.grantedLease {
+		m.grantedLease = granted
+	}
 }
 
 // dynamicRuleName is the stable rule name for the control loop's own limit on a
@@ -468,20 +531,24 @@ func (m *limitManager) shouldUpdateLimit(existing *limitState, rule ratelimit.Ru
 
 // createLimit installs a new schedd startup limit for a rule.
 func (m *limitManager) createLimit(ctx context.Context, rule ratelimit.Rule) error {
-	uuid, err := m.pushLimit(ctx, "", rule)
+	lease := m.leaseFor(rule, time.Now())
+	uuid, err := m.pushLimitWithLease(ctx, "", rule, lease)
 	if err != nil {
 		return fmt.Errorf("create startup limit: %w", err)
 	}
 
-	m.activeLimits[rule.LimitName()] = &limitState{
-		uuid:        uuid,
-		rule:        rule,
-		lastHit:     time.Now(),
-		lastUpdated: time.Now(),
-		rateCount:   rule.RateCount,
-		rateWindow:  rule.Window(),
-		expression:  rule.ClassAdExpression(m.siteAttribute),
+	limit := &limitState{
+		uuid:           uuid,
+		rule:           rule,
+		lastHit:        time.Now(),
+		lastUpdated:    time.Now(),
+		rateCount:      rule.RateCount,
+		rateWindow:     rule.Window(),
+		expression:     rule.ClassAdExpression(m.siteAttribute),
+		requestedLease: lease,
 	}
+	m.activeLimits[rule.LimitName()] = limit
+	m.learnGrant(ctx, limit)
 
 	m.logger.Infof(htcondorlogging.DestinationGeneral, "created %s limit %s (%s): %d jobs/%s, expression %s",
 		rule.Origin, uuid, rule.Name, rule.RateCount, rule.Window(), rule.ClassAdExpression(m.siteAttribute))
@@ -492,7 +559,8 @@ func (m *limitManager) createLimit(ctx context.Context, rule ratelimit.Rule) err
 // time. changed says whether the rule moved enough to be worth a log line; a
 // plain lease renewal is not logged.
 func (m *limitManager) renewLimit(ctx context.Context, existing *limitState, rule ratelimit.Rule, changed bool) error {
-	uuid, err := m.pushLimit(ctx, existing.uuid, rule)
+	lease := m.leaseFor(rule, time.Now())
+	uuid, err := m.pushLimitWithLease(ctx, existing.uuid, rule, lease)
 	if err != nil {
 		return fmt.Errorf("renew startup limit: %w", err)
 	}
@@ -504,10 +572,12 @@ func (m *limitManager) renewLimit(ctx context.Context, existing *limitState, rul
 	existing.rule = rule
 	existing.pending = nil
 	existing.pushErr = ""
-	existing.adoptedExpiry = time.Time{}
+	existing.grantedExpiry = time.Time{}
+	existing.requestedLease = lease
 	existing.rateCount = rule.RateCount
 	existing.rateWindow = rule.Window()
 	existing.lastUpdated = time.Now()
+	m.learnGrant(ctx, existing)
 
 	if changed {
 		m.logger.Infof(htcondorlogging.DestinationGeneral, "updated %s limit %s (%s): %d jobs/%s",
@@ -522,7 +592,13 @@ func (m *limitManager) renewLimit(ctx context.Context, existing *limitState, rul
 // the lease runs out. The check is in memory; only due limits reach the
 // schedd.
 func (m *limitManager) renewalInterval() time.Duration {
-	return renewalTick(m.cfg.lease)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lease := m.cfg.lease
+	if m.grantedLease > 0 && (lease <= 0 || m.grantedLease < lease) {
+		lease = m.grantedLease
+	}
+	return renewalTick(lease)
 }
 
 func renewalTick(lease time.Duration) time.Duration {
@@ -700,6 +776,9 @@ func (m *limitManager) refreshLimitStats(ctx context.Context) error {
 			limit.jobsSkipped = limitInfo.JobsSkipped
 			if limitInfo.Expression != "" {
 				limit.expression = limitInfo.Expression
+			}
+			if limitInfo.ExpiresAt > 0 {
+				m.noteGrant(limit, time.Unix(limitInfo.ExpiresAt, 0))
 			}
 
 			if limitInfo.LastIgnored > 0 {
@@ -969,6 +1048,11 @@ type installedLimit struct {
 	// refused.
 	active bool
 	err    string
+
+	// grantedLease is the lease the schedd granted on the last write, zero
+	// when unknown; leaseWarning is set when it is shorter than requested.
+	grantedLease time.Duration
+	leaseWarning string
 }
 
 // installedLimits returns every limit this daemon currently has in the schedd.
@@ -977,6 +1061,13 @@ type installedLimit struct {
 // limits, because that is all the per-pair ads needed. A static rule -- the
 // operator's own policy, and the thing most likely to be asked about -- was
 // therefore installed in the schedd and invisible in what the daemon published.
+func grantedLeaseOf(limit *limitState) time.Duration {
+	if limit.grantedExpiry.IsZero() || limit.requestedLease <= 0 {
+		return 0
+	}
+	return grantedLength(limit.lastUpdated, limit.grantedExpiry)
+}
+
 func (m *limitManager) installedLimits() []installedLimit {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -996,16 +1087,18 @@ func (m *limitManager) installedLimits() []installedLimit {
 	}
 	for _, limit := range m.activeLimits {
 		out = append(out, installedLimit{
-			rule:        limit.rule,
-			uuid:        limit.uuid,
-			rateCount:   limit.rateCount,
-			rateWindow:  limit.rateWindow,
-			hitCount:    limit.hitCount,
-			jobsSkipped: limit.jobsSkipped,
-			lastHit:     limit.lastHit,
-			expression:  limit.expression,
-			active:      true,
-			err:         limit.pushErr,
+			rule:         limit.rule,
+			uuid:         limit.uuid,
+			rateCount:    limit.rateCount,
+			rateWindow:   limit.rateWindow,
+			hitCount:     limit.hitCount,
+			jobsSkipped:  limit.jobsSkipped,
+			lastHit:      limit.lastHit,
+			expression:   limit.expression,
+			active:       true,
+			err:          limit.pushErr,
+			leaseWarning: limit.leaseWarning,
+			grantedLease: grantedLeaseOf(limit),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].rule.Name < out[j].rule.Name })

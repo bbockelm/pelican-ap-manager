@@ -32,6 +32,10 @@ type fakeSchedd struct {
 	nextUUID int
 	pushErr  error
 	queryErr error
+
+	// maxExpiration, when set, caps the granted lease the way the schedd's
+	// STARTUP_LIMIT_MAX_EXPIRATION does.
+	maxExpiration time.Duration
 }
 
 func newFakeSchedd() *fakeSchedd {
@@ -48,9 +52,15 @@ func (f *fakeSchedd) CreateStartupLimit(_ context.Context, req *htcondor.Startup
 		f.nextUUID++
 		uuid = fmt.Sprintf("uuid-%d", f.nextUUID)
 	}
+	lease := time.Duration(req.Expiration) * time.Second
+	if f.maxExpiration > 0 && lease > f.maxExpiration {
+		lease = f.maxExpiration
+	}
 	f.installed[uuid] = &htcondor.StartupLimit{
 		UUID: uuid, Tag: req.Tag, Name: req.Name, Expression: req.Expression,
 		RateCount: req.RateCount, RateWindow: req.RateWindow,
+		Expiration: int(lease.Seconds()),
+		ExpiresAt:  time.Now().Add(lease).Unix(),
 	}
 	return uuid, nil
 }
@@ -223,10 +233,61 @@ func TestReleaseAllShortensEveryLease(t *testing.T) {
 	}
 }
 
-// ageLimits moves every tracked limit's last write d into the past.
+// TestShortGrantedLeaseIsRenewedInTime: pelican-man asks for a 6h lease but
+// the schedd caps it at 30s. The limit must be renewed before the 30s run out,
+// and the short grant reported once.
+func TestShortGrantedLeaseIsRenewedInTime(t *testing.T) {
+	logger, warnLines := fileLoggerLevel(t, "level=WARN")
+	f := newFakeSchedd()
+	f.maxExpiration = 30 * time.Second
+	m := newTestLimitManager(t, f)
+	m.logger = logger
+	m.cfg.lease = 6 * time.Hour
+	a, b := testRule(5), testRule(7)
+	b.Name, b.User = "r2", "bob"
+	rules := []ratelimit.Rule{a, b}
+
+	if err := m.reconcile(context.Background(), rules); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	created := len(f.pushes)
+
+	ageLimits(m, 21*time.Second) // 9s left of the granted 30s
+	m.renewAll(context.Background())
+	if got := len(f.pushes) - created; got != 2 {
+		t.Fatalf("%d renewals with 9s left of a 30s grant, want 2: renewal follows the requested 6h lease", got)
+	}
+	for _, p := range f.pushes[created:] {
+		if p.UUID == "" {
+			t.Errorf("renewal of %s created a new limit", p.Name)
+		}
+	}
+	if n := warnLines("leases, requested 6h0m0s"); n != 1 {
+		t.Errorf("%d warnings for the short grant across 4 writes, want 1", n)
+	}
+	// The schedd's whole-second ExpiresAt can make a 30s grant read as 29s.
+	if got := m.renewalInterval(); got != renewalTick(30*time.Second) && got != renewalTick(29*time.Second) {
+		t.Errorf("renewalInterval = %v, want %v (from the granted lease)", got, renewalTick(30*time.Second))
+	}
+
+	svc := &Service{limitMgr: m, scheddName: "ap2101", startTime: time.Now(), adSequence: map[string]int{}}
+	ad := staticAd(t, svc, "r")
+	if w, _ := ad["StaticLimitLeaseWarning"].(string); !strings.Contains(w, "set STARTUP_LIMIT_MAX_EXPIRATION for the schedd") {
+		t.Errorf("StaticLimitLeaseWarning = %q", w)
+	}
+	if g := ad["StaticLimitLeaseGranted"]; g != 30 && g != 29 {
+		t.Errorf("StaticLimitLeaseGranted = %v, want 30", ad["StaticLimitLeaseGranted"])
+	}
+}
+
+// ageLimits moves every tracked limit's last write, and the expiry the
+// schedd granted it, d into the past: d passes.
 func ageLimits(m *limitManager, d time.Duration) {
 	for _, l := range m.activeLimits {
 		l.lastUpdated = l.lastUpdated.Add(-d)
+		if !l.grantedExpiry.IsZero() {
+			l.grantedExpiry = l.grantedExpiry.Add(-d)
+		}
 	}
 }
 
@@ -441,8 +502,13 @@ func TestAdoptedLimitIsRenewedBeforeItsScheddExpiry(t *testing.T) {
 		t.Fatalf("adopt: %v", err)
 	}
 	m.renewAll(context.Background())
+	if len(f.pushes) != 0 {
+		t.Fatalf("%d pushes right after adoption, want 0", len(f.pushes))
+	}
+	ageLimits(m, 21*time.Second) // two thirds of the 30s left
+	m.renewAll(context.Background())
 	if len(f.pushes) != 1 || f.pushes[0].UUID != "old" {
-		t.Fatalf("pushes = %d, want one renewal of the adopted limit 30s from expiry", len(f.pushes))
+		t.Fatalf("pushes = %d, want one renewal of the adopted limit 9s from expiry", len(f.pushes))
 	}
 	m.renewAll(context.Background())
 	if len(f.pushes) != 1 {

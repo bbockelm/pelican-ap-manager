@@ -263,11 +263,12 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 		case <-advTicker.C:
 			s.advertiseOnce()
-			// A reconfigure can change the lease.
+			// A reconfigure can change the lease, and the schedd can grant
+			// less than requested.
 			if iv := s.renewalInterval(); iv != renewEvery {
 				renewEvery = iv
 				renewTicker.Reset(iv)
-				s.Printf("limit lease now %s; checking renewals every %s", s.limitLease(), iv)
+				s.Printf("checking limit renewals every %s", iv)
 			}
 		case <-renewTicker.C:
 			s.renewLimitLeases(ctx)
@@ -289,8 +290,13 @@ func (s *Service) startLimitRenewal(ctx context.Context) *time.Ticker {
 	return time.NewTicker(interval)
 }
 
-// renewalInterval mirrors limitManager.renewalInterval for the configured lease.
+// renewalInterval is the limit manager's, which accounts for leases the
+// schedd shortened; before the manager exists, the same for the configured
+// lease.
 func (s *Service) renewalInterval() time.Duration {
+	if s.limitMgr != nil {
+		return s.limitMgr.renewalInterval()
+	}
 	return renewalTick(s.limitLease())
 }
 
@@ -2152,6 +2158,12 @@ func (s *Service) buildStaticLimitAds() []map[string]any {
 		}
 		if lim.err != "" {
 			ad["StaticLimitError"] = lim.err
+		}
+		if lim.grantedLease > 0 {
+			ad["StaticLimitLeaseGranted"] = int(lim.grantedLease.Seconds())
+		}
+		if lim.leaseWarning != "" {
+			ad["StaticLimitLeaseWarning"] = lim.leaseWarning
 		}
 		if w := s.siteWarnings[lim.rule.Name]; w != "" {
 			ad["StaticLimitWarning"] = w

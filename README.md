@@ -226,7 +226,7 @@ user=* rate=500 window=60s
 
 ### Limits are leases, not settings
 
-A rule you declare is permanent; the schedd limit derived from it is not. Every limit `pelican-man` installs carries a lease equal to the schedd's `STARTUP_LIMIT_MAX_EXPIRATION` (5 minutes by default), read from the local HTCondor configuration, and is renewed at two thirds of it. A limit is rewritten only for a renewal or a change to its rule; reconciling an unchanged rule does not touch the schedd.
+A rule you declare is permanent; the schedd limit derived from it is not. Every limit `pelican-man` installs requests a lease equal to the schedd's `STARTUP_LIMIT_MAX_EXPIRATION` (5 minutes by default), read from the local HTCondor configuration (`SCHEDD.STARTUP_LIMIT_MAX_EXPIRATION` first; expressions such as `6*3600` are evaluated). It is renewed at two thirds of the lease the schedd actually grants, which `pelican-man` reads back after each write. If the schedd grants less than requested, a warning is logged once and shown by `pelican-man -limits` and `-rules`. A limit is rewritten only for a renewal or a change to its rule; reconciling an unchanged rule does not touch the schedd.
 
 That is deliberate. These limits exist only because `pelican-man` decided they should, and it is the only thing that can decide they should not. On a clean shutdown it releases its limits; if it dies, they lapse within one lease rather than staying until somebody notices an unexplained limit in the schedd.
 

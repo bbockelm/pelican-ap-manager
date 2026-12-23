@@ -36,6 +36,8 @@ Published only on ads with `Origin = "static"`.
 | `StaticRateWindow` | Integer (seconds) | The rate window. |
 | `StaticLimitActive` | Boolean | Whether the schedd accepted the limit. `false` when it refused `CREATE_STARTUP_LIMIT` or its limits cannot be read. |
 | `StaticLimitError` | String | Why the last create or renewal failed, e.g. an authorization failure (the command needs `ADMINISTRATOR`), a rejected expression, or a schedd without startup limits; absent when it succeeded. Can be set while `StaticLimitActive` is `true`: an installed limit whose renewal failed. |
+| `StaticLimitLeaseGranted` | Integer (seconds) | The lease the schedd granted on the last write; absent until known. |
+| `StaticLimitLeaseWarning` | String | Set when the schedd granted a shorter lease than requested, e.g. `schedd granted 5m0s leases, requested 6h0m0s; set STARTUP_LIMIT_MAX_EXPIRATION for the schedd`. Renewal follows the granted lease. |
 | `StaticLimitUUID` | String | The schedd's identifier for the installed limit; absent when it is not installed. |
 | `StaticLimitHitCount` | Integer | Jobs this limit has matched. |
 | `StaticLimitJobsSkipped` | Integer | Jobs this limit has held back. |

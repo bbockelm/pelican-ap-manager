@@ -132,7 +132,7 @@ func reportLimits(ctx context.Context, condorCfg *condorconfig.Config, w io.Writ
 
 	out.printf("Startup limits in schedd %s:\n\n", schedd.Name())
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAME\tRATE\tALLOWED\tSKIPPED\tLAST HIT\tEXPRESSION")
+	_, _ = fmt.Fprintln(tw, "NAME\tRATE\tALLOWED\tSKIPPED\tLAST HIT\tEXPIRES\tEXPRESSION")
 	for _, l := range limits {
 		window := time.Duration(l.RateWindow) * time.Second
 		rate := fmt.Sprintf("%d/%s", l.RateCount, window)
@@ -140,15 +140,21 @@ func reportLimits(ctx context.Context, condorCfg *condorconfig.Config, w io.Writ
 			// A zero rate counts matching starts without blocking any.
 			rate = "monitor only"
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
 			nameOrUUID(l.Name, l.UUID), rate, l.JobsAllowed, l.JobsSkipped,
-			relativeTime(l.LastIgnored), truncate(l.Expression, 60))
+			relativeTime(l.LastIgnored), untilTime(l.ExpiresAt), truncate(l.Expression, 60))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 
 	out.printf("\nSKIPPED counts jobs this limit held back. LAST HIT is when it last did so.\n")
+	out.printf("pelican-man requests a %s lease and renews at two thirds of the lease the schedd grants.\n", cfg.LimitLease)
+	if status, err := readInfoStatus(cfg.InfoPath); err == nil {
+		for _, w := range status.leaseWarnings {
+			out.printf("Lease: %s\n", w)
+		}
+	}
 
 	out.printf("\nExpressions, as the schedd evaluates them (MY is the job, TARGET the matched machine):\n")
 	for _, l := range limits {
@@ -198,7 +204,8 @@ func reportRules(ctx context.Context, condorCfg *condorconfig.Config, w io.Write
 	}
 
 	now := time.Now()
-	refused, infoErr := refusedStaticRules(cfg.InfoPath)
+	status, infoErr := readInfoStatus(cfg.InfoPath)
+	refused := status.refused
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "NAME\tORIGIN\tRATE\tSELECTOR\tSTATUS\tNOTE")
 	for _, r := range rules {
@@ -220,6 +227,9 @@ func reportRules(ctx context.Context, condorCfg *condorconfig.Config, w io.Write
 	out.printf("\n%q means the rule should be installed in the schedd; run -limits to confirm.\n", statusEnforced)
 	if infoErr != nil {
 		out.printf("Install errors unknown: %v\n", infoErr)
+	}
+	for _, w := range status.leaseWarnings {
+		out.printf("Lease: %s\n", w)
 	}
 	if len(refused) > 0 {
 		out.printf("\nNot installed (from %s):\n", cfg.InfoPath)
@@ -278,25 +288,37 @@ func reportSiteWarnings(ctx context.Context, out *report, cfg *config.Config, ru
 	}
 }
 
-// refusedStaticRules reads the daemon's info file for static rules whose
-// limit is not installed (StaticLimitActive = false), keyed by rule name, with
-// StaticLimitError as the value.
-func refusedStaticRules(path string) (map[string]string, error) {
+// infoStatus is what the daemon's info file says about its static limits.
+type infoStatus struct {
+	// refused maps rules whose limit is not installed (StaticLimitActive =
+	// false) to StaticLimitError.
+	refused map[string]string
+	// leaseWarnings are the distinct StaticLimitLeaseWarning values.
+	leaseWarnings []string
+}
+
+// readInfoStatus reads the daemon's info file for its static limit ads.
+func readInfoStatus(path string) (infoStatus, error) {
+	st := infoStatus{refused: map[string]string{}}
 	if path == "" {
-		return nil, fmt.Errorf("PELICAN_MANAGER_INFO_PATH is not set")
+		return st, fmt.Errorf("PELICAN_MANAGER_INFO_PATH is not set")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return st, err
 	}
 	var ads []map[string]any
 	if err := json.Unmarshal(data, &ads); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return st, fmt.Errorf("%s: %w", path, err)
 	}
-	refused := map[string]string{}
+	seen := map[string]bool{}
 	for _, ad := range ads {
 		if ad["MyType"] != "PelicanLimit" || ad["Origin"] != string(ratelimit.OriginStatic) {
 			continue
+		}
+		if w, _ := ad["StaticLimitLeaseWarning"].(string); w != "" && !seen[w] {
+			seen[w] = true
+			st.leaseWarnings = append(st.leaseWarnings, w)
 		}
 		if active, ok := ad["StaticLimitActive"].(bool); !ok || active {
 			continue
@@ -306,9 +328,10 @@ func refusedStaticRules(path string) (map[string]string, error) {
 		if reason == "" {
 			reason = "not installed"
 		}
-		refused[name] = reason
+		st.refused[name] = reason
 	}
-	return refused, nil
+	sort.Strings(st.leaseWarnings)
+	return st, nil
 }
 
 // Status words used by reportRules.
@@ -383,6 +406,18 @@ func relativeTime(unix int64) string {
 		return "just now"
 	}
 	return d.String() + " ago"
+}
+
+// untilTime renders a Unix expiry as time remaining.
+func untilTime(unix int64) string {
+	if unix <= 0 {
+		return "-"
+	}
+	d := time.Until(time.Unix(unix, 0)).Truncate(time.Second)
+	if d <= 0 {
+		return "expired"
+	}
+	return "in " + d.String()
 }
 
 func truncate(s string, max int) string {
