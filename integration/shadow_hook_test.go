@@ -90,6 +90,7 @@ func TestShadowHookAnnotatesJobs(t *testing.T) {
 			w.Header().Set("X-Pelican-Namespace", "namespace=/test, require-token=false")
 			w.Header().Set("Link", "<"+target+">; rel=\"duplicate\"; pri=1; depth=1")
 			w.Header().Set("Location", target)
+			w.Header().Set("X-Pelican-Client-Location-Applied", hint)
 			w.WriteHeader(http.StatusTemporaryRedirect)
 			if r.Header.Get("X-Pelican-Debug") == "true" {
 				_ = json.NewEncoder(w).Encode(map[string]any{"clientInfo": map[string]any{"locationHint": hint}})

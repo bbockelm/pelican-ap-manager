@@ -296,9 +296,10 @@ func (p *Preparer) sortedCaches(ctx context.Context, in sandboxcheck.InputURL, h
 }
 
 // querySort asks the director's cache endpoint for the object with the
-// location hint and X-Pelican-Debug, without following the redirect. The
-// order is used only when the debug body shows the director sorted for the
-// hint.
+// location hint, without following the redirect. The order is used only when
+// the director says it applied the hint: an X-Pelican-Client-Location-Applied
+// response header, or, from a director not yet seen sending that header, a
+// locationHint in the X-Pelican-Debug body.
 func (p *Preparer) querySort(ctx context.Context, prober *sandboxcheck.Prober, in sandboxcheck.InputURL, hint string) sortEntry {
 	fail := sortEntry{prefix: in.Path}
 	director, err := prober.DirectorEndpoint(ctx, in)
@@ -317,7 +318,10 @@ func (p *Preparer) querySort(ctx context.Context, prober *sandboxcheck.Prober, i
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("X-Pelican-Client-Location", hint)
-	req.Header.Set("X-Pelican-Debug", "true")
+	wantDebug := !p.sendsAppliedHeader(director)
+	if wantDebug {
+		req.Header.Set("X-Pelican-Debug", "true")
+	}
 	resp, err := prober.Client.Do(req)
 	if err != nil {
 		p.debugf("shadow hook: director cache lookup for %s: %v", in.Key, unwrap(err))
@@ -348,18 +352,45 @@ func (p *Preparer) querySort(ctx context.Context, prober *sandboxcheck.Prober, i
 			e.caches = append(e.caches, c)
 		}
 	}
-	var dbg struct {
-		ClientInfo struct {
-			LocationHint string `json:"locationHint"`
-		} `json:"clientInfo"`
-	}
-	if json.Unmarshal(body, &dbg) == nil && dbg.ClientInfo.LocationHint != "" {
+	if applied := strings.TrimSpace(resp.Header.Get(appliedHeader)); applied != "" {
+		p.cacheMu.Lock()
+		p.appliedHeader[director] = p.now()
+		p.cacheMu.Unlock()
+		e.honored = true
+		if applied != hint {
+			p.debugf("shadow hook: the director applied location %q for hint %q", applied, hint)
+		}
+	} else if wantDebug && debugHintApplied(body) {
 		e.honored = true
 	} else {
 		p.stats.hintNotHonored.Add(1)
 		p.debugf("shadow hook: the director did not report sorting %s for the location hint; no caches chosen from it", e.prefix)
 	}
 	return e
+}
+
+// appliedHeader is the director's confirmation that it sorted for the
+// X-Pelican-Client-Location hint.
+const appliedHeader = "X-Pelican-Client-Location-Applied"
+
+// sendsAppliedHeader reports whether director sent appliedHeader within
+// appliedHeaderTTL.
+func (p *Preparer) sendsAppliedHeader(director string) bool {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	at, ok := p.appliedHeader[director]
+	return ok && p.now().Sub(at) < appliedHeaderTTL
+}
+
+// debugHintApplied reports whether an X-Pelican-Debug body shows the
+// director used a location hint.
+func debugHintApplied(body []byte) bool {
+	var dbg struct {
+		ClientInfo struct {
+			LocationHint string `json:"locationHint"`
+		} `json:"clientInfo"`
+	}
+	return json.Unmarshal(body, &dbg) == nil && dbg.ClientInfo.LocationHint != ""
 }
 
 // underPrefix reports whether p is prefix or below it.

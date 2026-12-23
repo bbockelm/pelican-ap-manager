@@ -28,6 +28,7 @@ type fakeFed struct {
 	originStatus  int
 	cacheDigest   string
 	honorHint     bool
+	appliedHeader bool // send X-Pelican-Client-Location-Applied when honoring
 	directorDelay time.Duration
 	originDelay   time.Duration
 	hints         []string
@@ -35,6 +36,7 @@ type fakeFed struct {
 	originHeads    atomic.Int64
 	directorObject atomic.Int64
 	directorOrigin atomic.Int64
+	debugRequests  atomic.Int64
 	prestages      atomic.Int64
 	cacheHeads     atomic.Int64
 	requests       atomic.Int64
@@ -42,7 +44,7 @@ type fakeFed struct {
 
 func newFakeFed(t *testing.T) *fakeFed {
 	t.Helper()
-	f := &fakeFed{originDigest: "crc32c=0a1b2c3d", originStatus: http.StatusOK, honorHint: true}
+	f := &fakeFed{originDigest: "crc32c=0a1b2c3d", originStatus: http.StatusOK, honorHint: true, appliedHeader: true}
 	for i := range f.caches {
 		f.caches[i] = httptest.NewTLSServer(http.HandlerFunc(f.serveCache))
 		t.Cleanup(f.caches[i].Close)
@@ -62,7 +64,7 @@ func (f *fakeFed) get() fakeFed {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return fakeFed{originDigest: f.originDigest, originStatus: f.originStatus, cacheDigest: f.cacheDigest,
-		honorHint: f.honorHint, directorDelay: f.directorDelay, originDelay: f.originDelay}
+		honorHint: f.honorHint, appliedHeader: f.appliedHeader, directorDelay: f.directorDelay, originDelay: f.originDelay}
 }
 
 func (f *fakeFed) serveFed(w http.ResponseWriter, r *http.Request) {
@@ -95,8 +97,12 @@ func (f *fakeFed) serveFed(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Link", fmt.Sprintf(`<%s%s>; rel="duplicate"; pri=2; depth=1, <%s%s>; rel="duplicate"; pri=1; depth=1`,
 			f.caches[1].URL, obj, f.caches[0].URL, obj))
 		w.Header().Set("Location", f.caches[0].URL+obj)
+		if cfg.honorHint && cfg.appliedHeader && hint != "" {
+			w.Header().Set("X-Pelican-Client-Location-Applied", hint)
+		}
 		w.WriteHeader(http.StatusTemporaryRedirect)
 		if r.Header.Get("X-Pelican-Debug") == "true" {
+			f.debugRequests.Add(1)
 			info := map[string]any{"ipAddr": "127.0.0.1"}
 			if cfg.honorHint {
 				info["locationHint"] = hint

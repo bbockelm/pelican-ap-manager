@@ -93,6 +93,47 @@ func TestPrepareIgnoresOrderNotSortedForHint(t *testing.T) {
 	}
 }
 
+func TestHintAppliedHeaderReplacesDebugOutput(t *testing.T) {
+	f := newFakeFed(t)
+	p := f.preparer(t, testConfig())
+	job := testJob("osdf:///test/a.txt")
+	resp := p.Prepare(context.Background(), job, locationEP("ip=128.104.1.1"))
+	if len(resp.Caches) != 2 {
+		t.Fatalf("caches %v from a director that sent the applied header", resp.Caches)
+	}
+	// A new hint is a new director request; the director is known to send
+	// the header, so no debug output is asked for.
+	resp = p.Prepare(context.Background(), job, locationEP("ip=128.104.1.2"))
+	if len(resp.Caches) != 2 || f.directorObject.Load() != 2 {
+		t.Fatalf("caches %v after %d director lookups", resp.Caches, f.directorObject.Load())
+	}
+	if n := f.debugRequests.Load(); n != 1 {
+		t.Errorf("debug output requested %d times; want only before the header was seen", n)
+	}
+	// Without the header, a debug body is not consulted.
+	f.set(func(f *fakeFed) { f.appliedHeader = false })
+	resp = p.Prepare(context.Background(), job, locationEP("ip=128.104.1.3"))
+	if len(resp.Caches) != 0 || p.Stats().HintNotHonored != 1 || f.debugRequests.Load() != 1 {
+		t.Errorf("caches %v, not honored %d, debug requests %d", resp.Caches, p.Stats().HintNotHonored, f.debugRequests.Load())
+	}
+}
+
+func TestHintDebugFallbackWithoutAppliedHeader(t *testing.T) {
+	f := newFakeFed(t)
+	f.set(func(f *fakeFed) { f.appliedHeader = false })
+	p := f.preparer(t, testConfig())
+	job := testJob("osdf:///test/a.txt")
+	for i, hint := range []string{"ip=128.104.1.1", "ip=128.104.1.2"} {
+		resp := p.Prepare(context.Background(), job, locationEP(hint))
+		if len(resp.Caches) != 2 {
+			t.Fatalf("hint %s: caches %v from the debug body", hint, resp.Caches)
+		}
+		if n := f.debugRequests.Load(); n != int64(i+1) {
+			t.Errorf("hint %s: debug output requested %d times", hint, n)
+		}
+	}
+}
+
 func TestPrepareLocalCaches(t *testing.T) {
 	f := newFakeFed(t)
 	p := f.preparer(t, testConfig())

@@ -63,7 +63,7 @@ func (s *Service) logShadowHookConfig(hc hookapi.Config) {
 
 func (s *Service) jobVerdict(id sandboxcheck.JobID) (sandboxcheck.JobVerdict, bool) {
 	if c := s.sandboxChecker(); c != nil {
-		return c.JobVerdict(id)
+		return c.LastIdleVerdict(id)
 	}
 	return sandboxcheck.JobVerdict{}, false
 }

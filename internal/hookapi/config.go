@@ -56,6 +56,9 @@ const (
 	// discoveryTTL bounds how long a federation's discovery is assumed
 	// cached by the prober.
 	discoveryTTL = 30 * time.Minute
+	// appliedHeaderTTL is how long a director that sent
+	// X-Pelican-Client-Location-Applied is not asked for debug output.
+	appliedHeaderTTL = 24 * time.Hour
 	// failureTTL is how long a failed lookup is remembered.
 	failureTTL = time.Minute
 	// prestageMaxDuration bounds one prestage, including the time it

@@ -68,7 +68,10 @@ type Preparer struct {
 	sums    map[string]sumEntry
 	// discovered: federations whose discovery the prober has cached.
 	discovered map[string]time.Time
-	flights    map[string]chan struct{}
+	// appliedHeader: directors seen sending X-Pelican-Client-Location-Applied,
+	// with when; debug output is not requested from them.
+	appliedHeader map[string]time.Time
+	flights       map[string]chan struct{}
 }
 
 type sortEntry struct {
@@ -116,6 +119,8 @@ func NewPreparer(bg context.Context, cfg Config, prober *sandboxcheck.Prober, cr
 		sums:       map[string]sumEntry{},
 		flights:    map[string]chan struct{}{},
 		discovered: map[string]time.Time{},
+
+		appliedHeader: map[string]time.Time{},
 	}
 	p.prestageSem = make(chan struct{}, max(cfg.MaxPrestages, 1))
 	p.setRootCAs(nil)
@@ -169,6 +174,7 @@ func (p *Preparer) SetSources(prober *sandboxcheck.Prober, creds sandboxcheck.Cr
 	p.origins = map[string]originEntry{}
 	p.sums = map[string]sumEntry{}
 	p.discovered = map[string]time.Time{}
+	p.appliedHeader = map[string]time.Time{}
 	p.cacheMu.Unlock()
 }
 
