@@ -29,10 +29,15 @@ const prestagePath = "/pelican/api/v1.0/prestage"
 // originLocations returns the origins of an object, from the cache or one
 // director lookup.
 func (p *Preparer) originLocations(ctx context.Context, in sandboxcheck.InputURL) (sandboxcheck.OriginLocations, bool) {
+	prober, _, _, _ := p.sources()
+	key := objectKey(prober, in)
+	if key == "" {
+		return sandboxcheck.OriginLocations{}, false
+	}
 	get := func() (originEntry, bool) {
 		p.cacheMu.Lock()
 		defer p.cacheMu.Unlock()
-		e, ok := p.origins[in.Key]
+		e, ok := p.origins[key]
 		if !ok || !p.now().Before(e.expires) {
 			return originEntry{}, false
 		}
@@ -44,11 +49,10 @@ func (p *Preparer) originLocations(ctx context.Context, in sandboxcheck.InputURL
 	if !p.discover(ctx, in) {
 		return sandboxcheck.OriginLocations{}, false
 	}
-	p.dedupe(ctx, "o|"+in.Key, func() {
+	p.dedupe(ctx, "o|"+key, func() {
 		if _, ok := get(); ok || !p.take(ctx) {
 			return
 		}
-		prober, _, _, _ := p.sources()
 		start := p.now()
 		loc, err := prober.LocateOrigins(ctx, in)
 		ttl := p.Config().ChecksumTTL
@@ -57,7 +61,8 @@ func (p *Preparer) originLocations(ctx context.Context, in sandboxcheck.InputURL
 			p.debugf("shadow hook: origin lookup for %s: %v", in.Key, err)
 		}
 		p.cacheMu.Lock()
-		p.origins[in.Key] = originEntry{loc: loc, ok: err == nil, expires: start.Add(ttl)}
+		prune(p.origins, start, func(e originEntry) time.Time { return e.expires }, maxOriginEntries)
+		p.origins[key] = originEntry{loc: loc, ok: err == nil, expires: start.Add(ttl)}
 		p.cacheMu.Unlock()
 	})
 	if e, ok := get(); ok {
@@ -112,7 +117,7 @@ func (p *Preparer) checksum(ctx context.Context, owner string, hi hookInput, tok
 	if !ok || !loc.Complete || len(loc.URLs) == 0 {
 		return nil, time.Time{}
 	}
-	token, key := "", hi.in.Key+"|"
+	token, key := "", hi.key+"|"
 	if loc.Namespace.RequireToken {
 		if token, ok = tokenFor(loc.Namespace, hi.in); !ok {
 			return nil, time.Time{}
@@ -167,11 +172,7 @@ func (p *Preparer) checksum(ctx context.Context, owner string, hi hookInput, tok
 			p.stats.checksums.Add(1)
 		}
 		p.cacheMu.Lock()
-		for k, e := range p.sums {
-			if !start.Before(e.expires) {
-				delete(p.sums, k)
-			}
-		}
+		prune(p.sums, start, func(e sumEntry) time.Time { return e.expires }, maxSumEntries)
 		p.sums[key] = sumEntry{values: agreed, at: start, expires: start.Add(ttl)}
 		p.cacheMu.Unlock()
 	})
@@ -243,24 +244,29 @@ func headDigest(ctx context.Context, client *http.Client, target, token string) 
 }
 
 // sortedCaches returns the director's cache order for the object's
-// namespace as seen from hint, from the cache or one director request.
+// namespace as seen from hint, from the cache or one director request. The
+// namespace comes from the object's origin lookup; an entry is reused only
+// for objects of exactly that namespace, so an object in a nested namespace
+// gets its own. While the namespace is unknown, the entry is per object.
 func (p *Preparer) sortedCaches(ctx context.Context, in sandboxcheck.InputURL, hint string) (sortEntry, bool) {
 	prober, _, _, _ := p.sources()
 	fed := prober.FederationKey(in)
 	if fed == "" {
 		return sortEntry{}, false
 	}
-	key := fed + "|" + hint
+	scope := "obj:" + in.Path
+	if loc, ok := p.originLocations(ctx, in); ok && loc.Namespace.Namespace != "" {
+		scope = "ns:" + loc.Namespace.Namespace
+	}
+	key := fed + "|" + hint + "|" + scope
 	find := func() (sortEntry, bool) {
 		p.cacheMu.Lock()
 		defer p.cacheMu.Unlock()
-		now := p.now()
-		for _, e := range p.sorts[key] {
-			if now.Before(e.expires) && underPrefix(in.Path, e.prefix) {
-				return e, true
-			}
+		e, ok := p.sorts[key]
+		if !ok || !p.now().Before(e.expires) {
+			return sortEntry{}, false
 		}
-		return sortEntry{}, false
+		return e, true
 	}
 	if e, ok := find(); ok {
 		return e, e.ok
@@ -280,13 +286,8 @@ func (p *Preparer) sortedCaches(ctx context.Context, in sandboxcheck.InputURL, h
 		}
 		e.expires = start.Add(ttl)
 		p.cacheMu.Lock()
-		var kept []sortEntry
-		for _, old := range p.sorts[key] {
-			if start.Before(old.expires) {
-				kept = append(kept, old)
-			}
-		}
-		p.sorts[key] = append(kept, e)
+		prune(p.sorts, start, func(e sortEntry) time.Time { return e.expires }, maxSortEntries)
+		p.sorts[key] = e
 		p.cacheMu.Unlock()
 	})
 	if e, ok := find(); ok {
@@ -393,12 +394,6 @@ func debugHintApplied(body []byte) bool {
 	return json.Unmarshal(body, &dbg) == nil && dbg.ClientInfo.LocationHint != ""
 }
 
-// underPrefix reports whether p is prefix or below it.
-func underPrefix(p, prefix string) bool {
-	prefix = strings.TrimSuffix(prefix, "/")
-	return prefix != "" && (p == prefix || strings.HasPrefix(p, prefix+"/"))
-}
-
 // cachePins returns the TLS key pins of a cache, from the cache or one
 // handshake.
 func (p *Preparer) cachePins(ctx context.Context, hostPort string) []string {
@@ -428,6 +423,7 @@ func (p *Preparer) cachePins(ctx context.Context, hostPort string) []string {
 			p.stats.pinsCaptured.Add(1)
 		}
 		p.cacheMu.Lock()
+		prune(p.pins, start, func(e pinEntry) time.Time { return e.expires }, maxPinEntries)
 		p.pins[hostPort] = pinEntry{pins: pins, expires: start.Add(ttl)}
 		p.cacheMu.Unlock()
 	})

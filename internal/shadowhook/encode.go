@@ -150,7 +150,7 @@ func validPin(s string) bool {
 // EncodePinEntry renders one PelicanCachePins entry,
 // "<host>:<port>=sha256/<base64>[,sha256/<base64>]".
 func EncodePinEntry(p CachePins) (string, bool) {
-	if p.HostPort == "" || len(p.Pins) == 0 {
+	if !validHostPort(p.HostPort) || len(p.Pins) == 0 {
 		return "", false
 	}
 	for _, pin := range p.Pins {
@@ -176,8 +176,8 @@ func ParsePins(s string) ([]CachePins, error) {
 			return nil, fmt.Errorf("pin entry %q has no '='", entry)
 		}
 		hp = strings.ToLower(strings.TrimSpace(hp))
-		if _, port, err := net.SplitHostPort(hp); err != nil || port == "" {
-			return nil, fmt.Errorf("pin entry %q does not name host:port", entry)
+		if !validHostPort(hp) {
+			return nil, fmt.Errorf("pin entry %q does not name host:port with a port in 1-65535", entry)
 		}
 		cp := CachePins{HostPort: hp}
 		for _, pin := range strings.Split(pins, ",") {
@@ -210,10 +210,26 @@ func ParseCacheList(s string) []string {
 // false for anything but an https URL with a host.
 func CacheBase(raw string) (string, bool) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil {
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil {
+		return "", false
+	}
+	if p := u.Port(); p != "" && !validPort(p) {
 		return "", false
 	}
 	return "https://" + strings.ToLower(u.Host), true
+}
+
+// validHostPort reports whether s is host:port with a host and a port in
+// 1-65535.
+func validHostPort(s string) bool {
+	host, port, err := net.SplitHostPort(s)
+	return err == nil && host != "" && validPort(port)
+}
+
+// validPort reports whether p is a decimal port in 1-65535.
+func validPort(p string) bool {
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535 && p == strconv.Itoa(n)
 }
 
 // CacheHostPort is the host:port a cache URL connects to (port 443 when
@@ -227,6 +243,9 @@ func CacheHostPort(cacheURL string) string {
 	port := u.Port()
 	if port == "" {
 		port = "443"
+	}
+	if host == "" || !validPort(port) {
+		return ""
 	}
 	return net.JoinHostPort(host, port)
 }

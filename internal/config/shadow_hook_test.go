@@ -12,7 +12,7 @@ func TestShadowHookDefaults(t *testing.T) {
 	}
 	h := cfg.ShadowHook
 	if h.Socket != "/var/lock/condor/pelican_man_hook.sock" || h.RequestRate != 1 || h.Budget != time.Minute ||
-		h.Caches != 2 || h.ChecksumTTL != 5*time.Minute || h.MaxPrestages != 16 ||
+		h.Caches != 2 || h.ChecksumTTL != 30*time.Second || h.MaxPrestages != 16 ||
 		len(h.LocationAttrs) != 1 || h.LocationAttrs[0] != "MachineAttrPelicanClientLocation0" {
 		t.Errorf("defaults = %+v", h)
 	}

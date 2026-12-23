@@ -103,7 +103,16 @@ func (p *Preparer) Prepare(ctx context.Context, job Job, ep shadowhook.EPInfo) s
 
 	// Caches, then their pins and prestages.
 	wg.Go(func() {
-		caches, contactable, nsFor := p.chooseCaches(ctx, inputs, hint, cfg.Caches, ep)
+		caches, listed, nsFor := p.chooseCaches(ctx, inputs, hint, cfg.Caches, ep)
+		// A cache the director listed for any input may be contacted without
+		// a token (TLS handshake); input i's token goes only to caches listed
+		// for input i.
+		contactable := map[string]bool{}
+		for _, l := range listed {
+			for c := range l {
+				contactable[c] = true
+			}
+		}
 		st.mu.Lock()
 		st.caches = caches
 		for _, c := range caches {
@@ -143,12 +152,17 @@ func (p *Preparer) Prepare(ctx context.Context, job Job, ep shadowhook.EPInfo) s
 				continue
 			}
 			for _, c := range caches {
-				if !contactable[c] {
+				if !listed[i][c] {
 					continue
 				}
 				st.mu.Lock()
 				st.planned++
+				capped := st.started >= maxPrestagesPerJob
 				st.mu.Unlock()
+				if capped {
+					p.stats.prestagesSkipped.Add(1)
+					continue
+				}
 				staged := make(chan bool, 1)
 				if !p.startPrestage(ctx, c, hi.in, token, func(ok bool) { staged <- ok }) {
 					continue
@@ -201,10 +215,12 @@ func (p *Preparer) Prepare(ctx context.Context, job Job, ep shadowhook.EPInfo) s
 			}
 		}
 	}
+	emitted := map[string]bool{} // one entry per object key, as the plugin keys them
 	for i, hi := range inputs {
-		if len(st.sums[i]) == 0 || !p.isFresh(st.sumAt[i]) {
+		if len(st.sums[i]) == 0 || !p.isFresh(st.sumAt[i]) || emitted[hi.key] {
 			continue
 		}
+		emitted[hi.key] = true
 		resp.Checksums = append(resp.Checksums, shadowhook.ObjectChecksums{URL: hi.raw, Values: st.sums[i]})
 		for _, obs := range st.observed[i] {
 			if differs(st.sums[i], obs) {
@@ -274,13 +290,13 @@ func differs(a, b []shadowhook.Checksum) bool {
 // chooseCaches returns the caches for the job, EP-local caches first, then
 // up to n chosen from the director's order for each input's namespace as
 // seen from hint (rank by rank across namespaces, namespaces with more inputs
-// first). contactable marks the caches the director listed: only those are
-// contacted (handshake, prestage) -- an EP-advertised cache the federation
-// does not list is never sent a request or a token. nsFor gives each input's
-// namespace when the director answered for it. Without a hint no cache is
-// chosen.
-func (p *Preparer) chooseCaches(ctx context.Context, inputs []hookInput, hint string, n int, ep shadowhook.EPInfo) (caches []string, contactable map[string]bool, nsFor map[int]sandboxcheck.NamespaceInfo) {
-	contactable = map[string]bool{}
+// first). listed[i] holds the caches the director listed for input i's
+// namespace and federation: only those are sent requests about input i --
+// an EP-advertised cache the federation does not list is never sent a
+// request or a token. nsFor gives each input's namespace when the director
+// answered for it. Without a hint no cache is chosen.
+func (p *Preparer) chooseCaches(ctx context.Context, inputs []hookInput, hint string, n int, ep shadowhook.EPInfo) (caches []string, listed []map[string]bool, nsFor map[int]sandboxcheck.NamespaceInfo) {
+	listed = make([]map[string]bool, len(inputs))
 	nsFor = map[int]sandboxcheck.NamespaceInfo{}
 	var locals []string
 	if v, ok := shadowhook.MachineAttrValue(ep, shadowhook.MachineLocalCaches); ok {
@@ -290,7 +306,7 @@ func (p *Preparer) chooseCaches(ctx context.Context, inputs []hookInput, hint st
 		}
 	}
 	if hint == "" {
-		return locals, contactable, nsFor
+		return locals, listed, nsFor
 	}
 
 	type group struct {
@@ -305,8 +321,9 @@ func (p *Preparer) chooseCaches(ctx context.Context, inputs []hookInput, hint st
 			continue
 		}
 		nsFor[i] = e.ns
+		listed[i] = map[string]bool{}
 		for _, c := range e.caches {
-			contactable[c] = true
+			listed[i][c] = true
 		}
 		if !e.honored {
 			continue
@@ -354,7 +371,7 @@ func (p *Preparer) chooseCaches(ctx context.Context, inputs []hookInput, hint st
 			break
 		}
 	}
-	return caches, contactable, nsFor
+	return caches, listed, nsFor
 }
 
 // epLocalPins reads the EP's PelicanLocalCachePins; a malformed value is

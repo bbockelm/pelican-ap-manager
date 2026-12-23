@@ -62,7 +62,9 @@ type Preparer struct {
 	stats counters
 
 	cacheMu sync.Mutex
-	sorts   map[string][]sortEntry
+	// sorts: the director's cache order per (federation, hint, namespace),
+	// or per object while its namespace is unknown.
+	sorts   map[string]sortEntry
 	pins    map[string]pinEntry
 	origins map[string]originEntry
 	sums    map[string]sumEntry
@@ -113,7 +115,7 @@ func NewPreparer(bg context.Context, cfg Config, prober *sandboxcheck.Prober, cr
 		log:        log,
 		now:        time.Now,
 		bg:         bg,
-		sorts:      map[string][]sortEntry{},
+		sorts:      map[string]sortEntry{},
 		pins:       map[string]pinEntry{},
 		origins:    map[string]originEntry{},
 		sums:       map[string]sumEntry{},
@@ -170,7 +172,7 @@ func (p *Preparer) SetSources(prober *sandboxcheck.Prober, creds sandboxcheck.Cr
 	p.prober, p.creds = prober, creds
 	p.mu.Unlock()
 	p.cacheMu.Lock()
-	p.sorts = map[string][]sortEntry{}
+	p.sorts = map[string]sortEntry{}
 	p.origins = map[string]originEntry{}
 	p.sums = map[string]sumEntry{}
 	p.discovered = map[string]time.Time{}
@@ -271,6 +273,7 @@ func (p *Preparer) infof(format string, args ...any) {
 type hookInput struct {
 	raw string
 	in  sandboxcheck.InputURL
+	key string // objectKey
 }
 
 // hookInputs lists the job's single-object inputs in allowed federations:
@@ -289,12 +292,13 @@ func hookInputs(job Job, prober *sandboxcheck.Prober) []hookInput {
 		if !ok || !singleObject(raw) || prober.Allowed(in) != nil {
 			continue
 		}
-		k := in.Key + "|" + in.TokenName
-		if seen[k] {
+		key := objectKey(prober, in)
+		k := key + "|" + in.TokenName
+		if key == "" || seen[k] {
 			continue
 		}
 		seen[k] = true
-		out = append(out, hookInput{raw: raw, in: in})
+		out = append(out, hookInput{raw: raw, in: in, key: key})
 		if len(out) == maxInputs {
 			break
 		}

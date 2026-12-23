@@ -16,6 +16,9 @@ type Request struct {
 	// job's identity is taken from the job queue; this is trusted only for
 	// choosing caches for this job.
 	EP EPInfo `json:"ep"`
+	// DeadlineUnixMilli is when the hook stops waiting for the answer
+	// (Unix milliseconds); pelican-man answers before it. Zero means none.
+	DeadlineUnixMilli int64 `json:"deadline_ms,omitempty"`
 }
 
 // EPInfo is the execution-point information in the shadow's job ad.

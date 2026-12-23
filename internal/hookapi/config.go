@@ -24,7 +24,9 @@ type Config struct {
 	// Caches is how many caches to choose through the director.
 	Caches int
 	// ChecksumTTL is how long an origin checksum is used after it was
-	// observed. An older one is never reported.
+	// observed. An older one is never reported. An object rewritten at the
+	// origin within this time of the last observation is reported with its
+	// old checksum.
 	ChecksumTTL time.Duration
 	// LocationAttrs are the job-ad attributes, in order, whose value may be
 	// an X-Pelican-Client-Location hint for the execution point.
@@ -40,7 +42,7 @@ func DefaultConfig() Config {
 		RequestRate:   1,
 		Budget:        60 * time.Second,
 		Caches:        2,
-		ChecksumTTL:   5 * time.Minute,
+		ChecksumTTL:   30 * time.Second,
 		LocationAttrs: []string{shadowhook.MachineAttr(shadowhook.MachineClientLocation)},
 		MaxPrestages:  16,
 	}
@@ -67,9 +69,28 @@ const (
 	// answerMargin is kept back from the budget to assemble and send the
 	// answer.
 	answerMargin = 500 * time.Millisecond
-	// maxConcurrentPerUID and maxConcurrent bound hook requests in flight.
+	// hookMargin is kept back from the deadline the hook sends, for the
+	// answer to reach it.
+	hookMargin = time.Second
+	// maxConcurrentPerUID and maxConcurrent bound hook requests being
+	// prepared; more wait for a slot until their deadline. maxWaiting bounds
+	// the requests waiting; beyond it a request is refused at once.
 	maxConcurrentPerUID = 8
 	maxConcurrent       = 64
+	maxWaiting          = 1024
+	// readTimeout bounds reading one request, headers and body; idleTimeout
+	// closes a kept-alive connection with no request.
+	readTimeout = 10 * time.Second
+	idleTimeout = 5 * time.Second
+	// maxPrestagesPerJob bounds one job's prestage requests, so one job with
+	// many inputs does not take every slot.
+	maxPrestagesPerJob = 4
+	// Size caps of the lookup caches. Expired entries are dropped on every
+	// insert; at the cap, the entries closest to expiry go first.
+	maxOriginEntries = 20000
+	maxSumEntries    = 20000
+	maxSortEntries   = 10000
+	maxPinEntries    = 1000
 	// checksumWorkers bounds one request's concurrent checksum lookups, so
 	// under the rate limit objects finish one at a time instead of all
 	// starting and none finishing.

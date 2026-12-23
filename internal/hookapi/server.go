@@ -41,9 +41,12 @@ type Server struct {
 	// peerUID reads a connection's peer uid; replaced in tests.
 	peerUID func(net.Conn) (int, bool)
 
-	mu     sync.Mutex
-	perUID map[int]int
-	total  int
+	mu      sync.Mutex
+	perUID  map[int]int
+	total   int
+	waiting int
+	// freed is closed, and replaced, whenever a slot is released.
+	freed chan struct{}
 }
 
 // NewServer builds a Server.
@@ -56,6 +59,7 @@ func NewServer(prep *Preparer, jobs JobSource, lookupUID UIDLookup, log Logger) 
 		selfUID:   os.Geteuid(),
 		peerUID:   socketPeerUID,
 		perUID:    map[int]int{},
+		freed:     make(chan struct{}),
 	}
 }
 
@@ -86,7 +90,9 @@ func (s *Server) Serve(ctx context.Context, path string) error {
 	}
 	srv := &http.Server{
 		Handler:           s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: readTimeout,
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       idleTimeout,
 		ConnContext: func(c context.Context, conn net.Conn) context.Context {
 			uid, ok := s.peerUID(conn)
 			return context.WithValue(c, peerKey{}, peer{uid: uid, ok: ok})
@@ -118,6 +124,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
+	arrived := time.Now()
 	s.prep.stats.requests.Add(1)
 	p, _ := r.Context().Value(peerKey{}).(peer)
 	if !p.ok {
@@ -125,19 +132,35 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, shadowhook.Response{Status: shadowhook.StatusDenied, Message: "peer credentials unavailable"})
 		return
 	}
-	if !s.acquire(p.uid) {
-		writeJSON(w, http.StatusTooManyRequests, shadowhook.Response{Status: shadowhook.StatusError, Message: "too many concurrent hook requests"})
-		return
-	}
-	defer s.release(p.uid)
 
+	// The body is read before a slot is taken; the server's ReadTimeout
+	// bounds it.
 	var req shadowhook.Request
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, shadowhook.Response{Status: shadowhook.StatusError, Message: "unreadable request"})
 		return
 	}
+
+	// Answer by the budget, counted from arrival, and before the hook's own
+	// deadline.
+	deadline := arrived.Add(max(s.prep.Config().Budget-answerMargin, answerMargin))
+	if req.DeadlineUnixMilli > 0 {
+		if d := time.UnixMilli(req.DeadlineUnixMilli).Add(-hookMargin); d.Before(deadline) {
+			deadline = d
+		}
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
+
+	if !s.acquire(ctx, p.uid) {
+		s.prep.stats.budgetExpired.Add(1)
+		writeJSON(w, http.StatusServiceUnavailable, shadowhook.Response{Status: shadowhook.StatusError, Message: "no free slot before the deadline"})
+		return
+	}
+	defer s.release(p.uid)
+
 	id := sandboxcheck.JobID{Cluster: req.Cluster, Proc: req.Proc}
-	job, ok, err := s.jobs.Job(r.Context(), id)
+	job, ok, err := s.jobs.Job(ctx, id)
 	switch {
 	case err != nil:
 		s.logf("shadow hook: looking up job %s: %v", id, err)
@@ -147,13 +170,13 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, shadowhook.Response{Status: shadowhook.StatusUnknownJob, Message: fmt.Sprintf("job %s is not in the queue", id)})
 		return
 	}
-	if !s.authorized(r.Context(), p.uid, job) {
+	if !s.authorized(ctx, p.uid, job) {
 		s.prep.stats.denied.Add(1)
 		s.logf("shadow hook: uid %d may not ask about job %s (owner %s)", p.uid, id, job.Owner)
 		writeJSON(w, http.StatusForbidden, shadowhook.Response{Status: shadowhook.StatusDenied, Message: fmt.Sprintf("job %s is not yours", id)})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.prep.Prepare(r.Context(), job, req.EP))
+	writeJSON(w, http.StatusOK, s.prep.Prepare(ctx, job, req.EP))
 }
 
 // authorized reports whether uid may ask about job.
@@ -172,15 +195,40 @@ func (s *Server) authorized(ctx context.Context, uid int, job Job) bool {
 	return false
 }
 
-func (s *Server) acquire(uid int) bool {
+// acquire takes a slot for uid, waiting until ctx ends. It refuses at once
+// when maxWaiting requests are already waiting.
+func (s *Server) acquire(ctx context.Context, uid int) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.total >= maxConcurrent || s.perUID[uid] >= maxConcurrentPerUID {
-		return false
+	queued := false
+	defer func() {
+		if queued {
+			s.waiting--
+		}
+		s.mu.Unlock()
+	}()
+	for {
+		if s.total < maxConcurrent && s.perUID[uid] < maxConcurrentPerUID {
+			s.total++
+			s.perUID[uid]++
+			return true
+		}
+		if !queued {
+			if s.waiting >= maxWaiting {
+				return false
+			}
+			s.waiting++
+			queued = true
+		}
+		freed := s.freed
+		s.mu.Unlock()
+		select {
+		case <-freed:
+			s.mu.Lock()
+		case <-ctx.Done():
+			s.mu.Lock()
+			return false
+		}
 	}
-	s.total++
-	s.perUID[uid]++
-	return true
 }
 
 func (s *Server) release(uid int) {
@@ -190,6 +238,8 @@ func (s *Server) release(uid int) {
 	if s.perUID[uid]--; s.perUID[uid] <= 0 {
 		delete(s.perUID, uid)
 	}
+	close(s.freed)
+	s.freed = make(chan struct{})
 }
 
 func (s *Server) logf(format string, args ...any) {

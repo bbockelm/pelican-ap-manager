@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/PelicanPlatform/classad/ast"
 	"github.com/PelicanPlatform/classad/classad"
 )
 
@@ -21,12 +22,15 @@ const (
 )
 
 // RequestFromJobAd builds a Request from the shadow's job ad: the job id,
-// and the string-valued MachineAttr*0 attributes, StartdIpAddr and RemoteHost.
+// and the MachineAttr*0 attributes, StartdIpAddr and RemoteHost. Only
+// literal values are read -- the shadow and schedd write these as literals
+// -- and no expression is evaluated, so a job ad cannot make the hook spend
+// time evaluating.
 func RequestFromJobAd(ad *classad.ClassAd) (Request, error) {
-	cluster, ok1 := ad.EvaluateAttrInt("ClusterId")
-	proc, ok2 := ad.EvaluateAttrInt("ProcId")
+	cluster, ok1 := literalInt(ad, "ClusterId")
+	proc, ok2 := literalInt(ad, "ProcId")
 	if !ok1 || !ok2 {
-		return Request{}, errors.New("job ad has no ClusterId/ProcId")
+		return Request{}, errors.New("job ad has no literal ClusterId/ProcId")
 	}
 	req := Request{Cluster: cluster, Proc: proc}
 	for _, name := range ad.GetAttributes() {
@@ -34,7 +38,7 @@ func RequestFromJobAd(ad *classad.ClassAd) (Request, error) {
 		if !strings.HasPrefix(lower, "machineattr") || !strings.HasSuffix(lower, "0") {
 			continue
 		}
-		v, ok := ad.EvaluateAttrString(name)
+		v, ok := literalString(ad, name)
 		if !ok || len(v) > maxMachineAttrBytes {
 			continue
 		}
@@ -46,9 +50,33 @@ func RequestFromJobAd(ad *classad.ClassAd) (Request, error) {
 		}
 		req.EP.MachineAttrs[name] = v
 	}
-	req.EP.StartdIPAddr, _ = ad.EvaluateAttrString("StartdIpAddr")
-	req.EP.RemoteHost, _ = ad.EvaluateAttrString("RemoteHost")
+	req.EP.StartdIPAddr, _ = literalString(ad, "StartdIpAddr")
+	req.EP.RemoteHost, _ = literalString(ad, "RemoteHost")
 	return req, nil
+}
+
+// literalString returns attr's value when it is a string literal.
+func literalString(ad *classad.ClassAd, attr string) (string, bool) {
+	e, ok := ad.Lookup(attr)
+	if !ok {
+		return "", false
+	}
+	if lit, ok := e.AST().(*ast.StringLiteral); ok {
+		return lit.Value, true
+	}
+	return "", false
+}
+
+// literalInt returns attr's value when it is an integer literal.
+func literalInt(ad *classad.ClassAd, attr string) (int64, bool) {
+	e, ok := ad.Lookup(attr)
+	if !ok {
+		return 0, false
+	}
+	if lit, ok := e.AST().(*ast.IntegerLiteral); ok {
+		return lit.Value, true
+	}
+	return 0, false
 }
 
 // Call posts req to pelican-man's hook API on the Unix socket at path.

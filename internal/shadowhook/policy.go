@@ -18,6 +18,7 @@ const FailureStatusCode = 1
 //
 // A route with no observation, or none in a common algorithm, or a matching
 // one, makes the answer false.
+// It does not know about the EP's Client.PreferredCaches, which the plugin also uses.
 func ProvableMismatch(origin []Checksum, routes []string, fallback bool, observed map[string][]Checksum) bool {
 	if fallback || len(origin) == 0 || len(routes) == 0 {
 		return false
