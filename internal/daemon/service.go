@@ -19,6 +19,7 @@ import (
 	"github.com/bbockelm/pelican-ap-manager/internal/config"
 	"github.com/bbockelm/pelican-ap-manager/internal/control"
 	"github.com/bbockelm/pelican-ap-manager/internal/director"
+	"github.com/bbockelm/pelican-ap-manager/internal/hookapi"
 	"github.com/bbockelm/pelican-ap-manager/internal/jobqueue"
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
 	"github.com/bbockelm/pelican-ap-manager/internal/sandboxcheck"
@@ -70,6 +71,11 @@ type Service struct {
 	// by ruleMu.
 	sandbox    *sandboxcheck.Checker
 	sandboxCfg config.SandboxValidation
+
+	// shadowHook prepares job starts for the shadow hook API; nil when the
+	// API is not served. Guarded by ruleMu.
+	shadowHook       *hookapi.Preparer
+	shadowHookSocket string
 
 	// mode decides what the service does with the limits it derives:
 	// ModeEnforcing installs them, ModeObserving computes and publishes them
@@ -627,6 +633,7 @@ func (s *Service) advertiseOnce() {
 	ads := s.buildSummaryAds()
 	ads = append(ads, s.buildLimitAds()...)
 	ads = append(ads, s.buildSandboxValidationAds()...)
+	ads = append(ads, s.buildShadowHookAds()...)
 
 	// The info file is written even with nothing to say. It is a local snapshot
 	// of what the daemon currently believes, and "currently nothing" is an

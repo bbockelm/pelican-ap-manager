@@ -42,6 +42,8 @@ type JobInfo struct {
 	// LastHoldReason survives a release; it tells whether pelican-man held
 	// the job before.
 	LastHoldReason string
+	// OsUser is the account the job runs as.
+	OsUser string
 }
 
 // Mirror maintains an in-memory snapshot of the schedd job queue.
@@ -76,6 +78,7 @@ var defaultProjection = []string{
 	"OAuthServicesNeeded",
 	"ContainerImage",
 	"LastHoldReason",
+	"OsUser",
 }
 
 // NewMirror constructs a mirror using the job queue log when available; otherwise it falls back to schedd polling.
@@ -244,6 +247,14 @@ func (m *Mirror) Snapshot() map[Key]JobInfo {
 	return out
 }
 
+// Get returns one job from the current snapshot.
+func (m *Mirror) Get(k Key) (JobInfo, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	j, ok := m.jobs[k]
+	return j, ok
+}
+
 // Close releases any resources held by the log reader.
 func (m *Mirror) Close() error {
 	if m.reader != nil {
@@ -291,6 +302,7 @@ func jobInfoFromAd(ad *classad.ClassAd) (Key, JobInfo, bool) {
 	oauthServices, _ := ad.EvaluateAttrString("OAuthServicesNeeded")
 	containerImage, _ := ad.EvaluateAttrString("ContainerImage")
 	lastHoldReason, _ := ad.EvaluateAttrString("LastHoldReason")
+	osUser, _ := ad.EvaluateAttrString("OsUser")
 
 	info := JobInfo{
 		Owner:               owner,
@@ -307,6 +319,7 @@ func jobInfoFromAd(ad *classad.ClassAd) (Key, JobInfo, bool) {
 		OAuthServicesNeeded: oauthServices,
 		ContainerImage:      containerImage,
 		LastHoldReason:      lastHoldReason,
+		OsUser:              osUser,
 	}
 
 	return Key{ClusterID: cluster, ProcID: proc}, info, true

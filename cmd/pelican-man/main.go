@@ -208,6 +208,9 @@ func run() error {
 	// SIGHUP / DC_RECONFIG: re-derive the pelican configuration from the freshly
 	// reloaded HTCondor config and push the runtime-adjustable knobs into the
 	// service.
+	// The sandbox settings the shadow-hook API was last configured with; only
+	// the reconfigure callback touches it.
+	lastSandbox := cfg.SandboxValidation
 	d.OnReconfig(func(newCondorCfg *condorconfig.Config) {
 		newCfg, rerr := config.LoadFrom(newCondorCfg)
 		if rerr != nil {
@@ -221,6 +224,8 @@ func run() error {
 		svc.SetEnforcement(newCfg.EnforcementMode)
 		svc.SetLimitLease(newCfg.LimitLease)
 		svc.ReconfigureSandbox(newCfg.SandboxValidation)
+		svc.ReconfigureShadowHook(newCfg.ShadowHook, newCfg.SandboxValidation, lastSandbox)
+		lastSandbox = newCfg.SandboxValidation
 		if newCfg.LimitLeaseWarning != "" {
 			log.Warnf(htcondorlogging.DestinationGeneral, "%s", newCfg.LimitLeaseWarning)
 		}
@@ -233,6 +238,8 @@ func run() error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	svc.StartShadowHook(ctx, cfg.ShadowHook, cfg.SandboxValidation)
 
 	var wg sync.WaitGroup
 

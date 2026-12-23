@@ -425,6 +425,61 @@ SYSTEM_PERIODIC_RELEASE = HoldReasonCode == 1 && regexp("^pelican-man:", HoldRea
 
 Credentials are read from HTCondor's OAuth credential directory, `$(SEC_CREDENTIAL_DIRECTORY_OAUTH)/<Owner>/<service>.use`, for the services in the job's `OAuthServicesNeeded` (`*` in a service name is stored as `_`). Any of the job's credentials whose scopes cover the object is used for reads. The files are read as root: this works when `condor_master` starts `pelican-man` as root and it drops privileges as usual. Running unprivileged, protected namespaces are reported as `unknown` and never held. Token contents are not logged or advertised.
 
+## Shadow hook
+
+`pelican-shadow-hook` is a `condor_shadow` prepare-job hook. Before each job starts, it asks `pelican-man` for the job's Pelican inputs and adds three attributes to the job ad that the shadow sends to the starter. The Pelican transfer plugin reads them.
+
+| Attribute | Syntax |
+|---|---|
+| `PelicanPreferredCaches` | `"https://cache1:8443, https://cache2, +"`: caches for the EP, best first. The trailing `+` lets the plugin use other caches after these. |
+| `PelicanCachePins` | `"cache1:8443=sha256/<b64>,sha256/<b64>; cache2:443=sha256/<b64>"`: SPKI SHA-256 pins (leaf and issuer), standard base64, per cache `host:port`. |
+| `PelicanExpectedChecksums` | `"<url>=<alg>:<value>[,<alg>:<value>]; <url>=..."`: `<url>` as written in `TransferInput`. `crc32c` and `crc32` are 8 hex digits; `md5` and `sha` (SHA-1) are standard base64. |
+
+It also adds `PelicanHookStatus` (`ok`, `partial`, `failed`, `denied`, `unknown-job`, `unavailable` or `error`), `PelicanHookMessage`, `PelicanHookSandbox` (`ready`, `not-ready` or `unknown`), `PelicanHookLocationSource`, `PelicanHookCachesChosen`, `PelicanHookPrestage`, `PelicanHookCacheMismatches`, `PelicanHookChecksumsDropped` and `PelicanHookPinsDropped`. These attributes are in the starter's copy of the job ad (`.job.ad`), not the schedd's.
+
+Install the binary where the job's owner can run it and nobody else can write it:
+
+```bash
+make hook
+install -D -m 0755 bin/pelican-shadow-hook /usr/libexec/pelican-ap-manager/pelican-shadow-hook
+```
+
+On the access point:
+
+```
+SHADOW_JOB_HOOK_KEYWORD = PELICAN
+PELICAN_HOOK_SHADOW_PREPARE_JOB = /usr/libexec/pelican-ap-manager/pelican-shadow-hook
+PELICAN_HOOK_SHADOW_PREPARE_JOB_ARGS = -socket $(LOCK)/pelican_man_hook.sock
+PELICAN_HOOK_SHADOW_PREPARE_JOB_TIMEOUT = 90
+SYSTEM_JOB_MACHINE_ATTRS = $(SYSTEM_JOB_MACHINE_ATTRS) PelicanClientLocation PelicanLocalCaches PelicanLocalCachePins
+```
+
+`SHADOW_JOB_HOOK_KEYWORD` applies the hook to every job, whatever its `HookKeyword`. To use it as a default instead, set `SHADOW_DEFAULT_JOB_HOOK_KEYWORD = PELICAN`. Keep the timeout above `PELICAN_MANAGER_HOOK_TIME_BUDGET` plus a few seconds. The hook gives up after 75s by default (`-timeout`). A hook that times out puts the job back to idle.
+
+On the execution points (all optional):
+
+```
+PelicanClientLocation = "lat=43.07,long=-89.40"
+PelicanLocalCaches = "https://cache.site.example:8443"
+PelicanLocalCachePins = "cache.site.example:8443=sha256/<b64>"
+STARTD_ATTRS = $(STARTD_ATTRS) PelicanClientLocation PelicanLocalCaches PelicanLocalCachePins
+```
+
+`PelicanClientLocation` is `lat=<deg>,long=<deg>` or `ip=<address>`. `PelicanLocalCaches` uses the `PelicanPreferredCaches` syntax, without `+`. `PelicanLocalCachePins` uses the `PelicanCachePins` syntax.
+
+For each job, `pelican-man`:
+
+1. Checks that the caller's uid owns the job (`SO_PEERCRED`; root and the daemon's own uid may ask about any job), then reads the job itself from the queue.
+2. Reports the input-validation verdict in `PelicanHookSandbox`. It never fails the job on it.
+3. Picks a location hint: the first `PELICAN_MANAGER_HOOK_LOCATION_ATTRS` attribute that is set, else the startd's address if it is globally routable, else none. With a hint, it asks the director's `/api/v1.0/director/object<path>` with `X-Pelican-Client-Location` for each input's namespace and takes the top `PELICAN_MANAGER_HOOK_CACHES` caches from the redirect and `Link` header. The answer is reused per (namespace, hint) for 5 minutes. If the director ignored the hint, or there is no hint, it picks no director caches. The EP's `PelicanLocalCaches` go first either way.
+4. Records each chosen cache's leaf and issuer key pins from a TLS handshake verified against the system roots, reused per host for an hour. EP-local caches the director did not list are not contacted; their pins come from `PelicanLocalCachePins` only.
+5. For each single-object input, sends `HEAD` with `Want-Digest: crc32c, md5` to every origin the director lists, with the job's token if the namespace requires one. It records a checksum only when the origin list is complete and all origins agree. An origin with no `Digest` header gives no checksum. Results are reused for `PELICAN_MANAGER_HOOK_CHECKSUM_TTL` and never past it. Directories, recursive inputs, `pack=` URLs, URLs with `;`, `,` or whitespace, and federations outside `PELICAN_MANAGER_SANDBOX_FEDERATIONS` are skipped.
+6. Asks each chosen cache that the director listed to prestage each input (`/pelican/api/v1.0/prestage`). This is advisory and continues in the background for up to 10 minutes, at most `PELICAN_MANAGER_HOOK_MAX_PRESTAGES` at once. After a prestage, it compares the cache's `Digest` with the origin's.
+
+Every request is https, goes to an allowed federation, and draws from one limiter (`PELICAN_MANAGER_HOOK_REQUEST_RATE`). The answer comes within `PELICAN_MANAGER_HOOK_TIME_BUDGET`; whatever is not ready by then is left out (`PelicanHookStatus = "partial"`). Each added attribute is capped at 8 KiB and all three together at 24 KiB. Whole entries are dropped and counted, never cut.
+
+**The hook is advisory.** If `pelican-man` is unreachable or answers with an error, the hook prints only diagnostics and exits 0, and the job runs. It sets `HookStatusCode = 1` only when it can prove the job would get the wrong data: no `+` in the cache list, every chosen cache reported a checksum, and each differs from the origin's. The shadow then holds the job with `HoldReasonCode = 48` (`HookShadowPrepareJobFailure`) and `HoldReasonSubCode = 1`. Because the hook always ends the cache list with `+`, this does not happen today. A differing cache checksum is counted in `PelicanHookCacheMismatches` instead.
+
 ---
 
 ## Configuration reference
@@ -485,6 +540,20 @@ All settings come from HTCondor configuration macros, resolved the same way `con
 | `PELICAN_MANAGER_STATE_DB_TABLE` | `pelican_manager_state` | Table holding the state rows. |
 | `PELICAN_MANAGER_ADDRESS_FILE` | `$(LOG)/.pelican_manager_address` | Where the command address is published. |
 
+### Shadow hook
+
+| Macro | Default | Meaning |
+|---|---|---|
+| `PELICAN_MANAGER_HOOK_SOCKET` | `$(LOCK)/pelican_man_hook.sock` | Unix socket for the hook API. Empty disables it. Read at startup only. |
+| `PELICAN_MANAGER_HOOK_REQUEST_RATE` | `1` | Outbound requests per second (director, origins, caches), across all jobs. Bursts up to ten seconds' worth. `0` sends none. |
+| `PELICAN_MANAGER_HOOK_TIME_BUDGET` | `60s` | Longest time one hook request takes. |
+| `PELICAN_MANAGER_HOOK_CACHES` | `2` | Director caches per job, after the EP's own. |
+| `PELICAN_MANAGER_HOOK_CHECKSUM_TTL` | `5m` | How long an origin checksum is used. |
+| `PELICAN_MANAGER_HOOK_LOCATION_ATTRS` | `MachineAttrPelicanClientLocation0` | Job attributes holding the EP's location, first match wins. |
+| `PELICAN_MANAGER_HOOK_MAX_PRESTAGES` | `16` | Most prestage requests in flight. |
+
+The hook API shares `PELICAN_MANAGER_OSDF_DISCOVERY_URL`, `PELICAN_MANAGER_SANDBOX_FEDERATIONS` and `SEC_CREDENTIAL_DIRECTORY_OAUTH` with input validation.
+
 ### State and logging
 
 | Macro | Default | Meaning |
@@ -538,9 +607,12 @@ pelican-man -limits-all
 
 # Input validation: counts, would-hold vs held, requests made.
 condor_status -any -constraint 'MyType == "PelicanSandboxValidation"'
+
+# Shadow hook: requests, caches chosen, checksums, prestages.
+condor_status -any -constraint 'MyType == "PelicanShadowHook"'
 ```
 
-Attribute references: [summary, sandbox and validation ads](docs/pelican-summary-ad-attributes.md), [limit ads](docs/pelican-limit-ad-attributes.md).
+Attribute references: [summary, sandbox, validation and shadow-hook ads](docs/pelican-summary-ad-attributes.md), [limit ads](docs/pelican-limit-ad-attributes.md).
 
 `$(SPOOL)/pelican_info.json` carries the same ClassAd content for local inspection, and `$(SPOOL)/pelican_rate_rules.json` shows the rule set as stored.
 
