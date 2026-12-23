@@ -37,6 +37,8 @@ Published only on ads with `Origin = "static"`.
 | `StaticLimitHitCount` | Integer | Jobs this limit has matched. |
 | `StaticLimitJobsSkipped` | Integer | Jobs this limit has held back. |
 | `StaticLimitLastHit` | Integer (Unix timestamp) | When it last held a job back; absent if never. |
+| `StaticLimitExpression` | String | The match expression as the schedd reports it, with `MY` the job and `TARGET` the matched machine. |
+| `StaticLimitWarning` | String | Why the rule's `site=` selector matches no machine the collector knows, e.g. `no machine ad defines GLIDEIN_ResourceName` or `no machine ad has GLIDEIN_ResourceName = "UCSD"`; absent when it does. Checked every 10 minutes and when the rule set changes. |
 
 ## Identification and Metadata
 

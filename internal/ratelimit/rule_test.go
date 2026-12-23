@@ -128,6 +128,7 @@ func TestClassAdExpression(t *testing.T) {
 	tests := []struct {
 		name string
 		rule Rule
+		attr string // PELICAN_MANAGER_SITE_ATTRIBUTE; siteAttr when empty
 		want string
 	}{
 		{
@@ -138,12 +139,18 @@ func TestClassAdExpression(t *testing.T) {
 		{
 			name: "single source",
 			rule: Rule{User: "alice", Site: "UCSD", Sources: []string{"osdf://ospool"}},
-			want: `(JOB.Owner =?= "alice" && stringListMember("osdf://ospool", JOB.PelicanInputPrefixes ?: "") && TARGET.GLIDEIN_Site =?= "UCSD")`,
+			want: `(JOB.Owner =?= "alice" && regexp("(^|[ ,])(((?i:osdf|stash):///?|(?i:pelican)://(?i:osg-htc[.]org)/)ospool([/ ,]|$))", JOB.TransferInput ?: "") && TARGET.GLIDEIN_Site =?= "UCSD")`,
 		},
 		{
-			name: "several sources are a disjunction",
-			rule: Rule{User: "alice", Sources: []string{"a", "b"}},
-			want: `(JOB.Owner =?= "alice" && (stringListMember("a", JOB.PelicanInputPrefixes ?: "") || stringListMember("b", JOB.PelicanInputPrefixes ?: "")))`,
+			name: "several sources are one alternation",
+			rule: Rule{User: "alice", Sources: []string{"osdf:///ospool/a", "https://h.example/b"}},
+			want: `(JOB.Owner =?= "alice" && regexp("(^|[ ,])(((?i:osdf|stash):///?|(?i:pelican)://(?i:osg-htc[.]org)/)ospool/a([/ ,]|$)|(?i:https)://(?i:h[.]example)/b([/ ,]|$))", JOB.TransferInput ?: ""))`,
+		},
+		{
+			name: "job-ad site attribute maps to the machine attribute",
+			rule: Rule{Site: "UCSD"},
+			attr: "MachineAttrGLIDEIN_ResourceName0",
+			want: `(TARGET.GLIDEIN_ResourceName =?= "UCSD")`,
 		},
 		{
 			name: "wildcards drop their clauses",
@@ -164,7 +171,11 @@ func TestClassAdExpression(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.rule.ClassAdExpression(siteAttr); got != tc.want {
+			attr := tc.attr
+			if attr == "" {
+				attr = siteAttr
+			}
+			if got := tc.rule.ClassAdExpression(attr); got != tc.want {
 				t.Errorf("ClassAdExpression() =\n  %s\nwant\n  %s", got, tc.want)
 			}
 		})

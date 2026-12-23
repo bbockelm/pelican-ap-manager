@@ -87,6 +87,14 @@ type Service struct {
 	stateStore     store.StateStore
 	stateStoreDesc string
 
+	// siteWarnings holds, per static rule name, why its site= selector cannot
+	// match any machine the collector knows of (see checkSiteRules).
+	// siteCheckKey and siteCheckedAt rate-limit the check. Touched only from
+	// the advertise cycle.
+	siteWarnings  map[string]string
+	siteCheckKey  string
+	siteCheckedAt time.Time
+
 	ruleMu sync.RWMutex
 }
 
@@ -186,6 +194,8 @@ func (s *Service) Run(ctx context.Context) error {
 		return s.runOnce(ctx)
 	}
 	s.Printf("pelican-man starting: poll=%s advertise=%s stats_window=%s", s.pollInterval, s.advertiseInterval, s.statsWindow)
+	s.Printf("site= rules match machine attribute TARGET.%s (PELICAN_MANAGER_SITE_ATTRIBUTE = %s)",
+		ratelimit.MachineSiteAttribute(s.siteAttribute), s.siteAttribute)
 
 	pollTicker := time.NewTicker(s.pollInterval)
 	advTicker := time.NewTicker(s.advertiseInterval)
@@ -571,6 +581,7 @@ func (s *Service) advertiseOnce() {
 	s.updatePairControllers()
 	s.updateLimitControllers()
 	s.updateScheddLimits()
+	s.checkSiteRules()
 
 	ads := s.buildSummaryAds()
 	ads = append(ads, s.buildLimitAds()...)
@@ -2104,6 +2115,10 @@ func (s *Service) buildStaticLimitAds(covered map[UserSitePair]struct{}) []map[s
 			// What it has done.
 			"StaticLimitHitCount":    lim.hitCount,
 			"StaticLimitJobsSkipped": lim.jobsSkipped,
+			"StaticLimitExpression":  lim.expression,
+		}
+		if w := s.siteWarnings[lim.rule.Name]; w != "" {
+			ad["StaticLimitWarning"] = w
 		}
 		if !lim.lastHit.IsZero() {
 			ad["StaticLimitLastHit"] = lim.lastHit.Unix()

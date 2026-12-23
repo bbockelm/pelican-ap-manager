@@ -90,7 +90,8 @@ PELICAN_MANAGER_RATE_RULES          = ligo_ucsd, psu_all
 PELICAN_MANAGER_RATE_RULE_LIGO_UCSD = user=ligo site=UCSD rate=20 window=60s
 PELICAN_MANAGER_RATE_RULE_PSU_ALL   = site=PSU-LIGO rate=5 window=2m note="incident 4471"
 
-# Which machine attribute names the execution site in your pool.
+# The job-ad attribute naming the execution site (the schedd's copy of the
+# machine's GLIDEIN_ResourceName). site= limits test the machine attribute.
 PELICAN_MANAGER_SITE_ATTRIBUTE = MachineAttrGLIDEIN_ResourceName0
 ```
 
@@ -120,11 +121,19 @@ $ pelican-man -limits
 Startup limits in schedd submit-1@ap.example.org:
 
 NAME                       RATE     ALLOWED  SKIPPED  LAST HIT   EXPRESSION
-pelican_static_ligo_ucsd   20/1m0s  431      12       3m14s ago  ((MY.Owner =?= "ligo") && (TARGET.MachineAttrGLIDE…
-pelican_static_psu_all     5/2m0s   88       0        never      (TARGET.MachineAttrGLIDEIN_ResourceName0 =?= "PSU-…
+pelican_static_ligo_ucsd   20/1m0s  431      12       3m14s ago  (MY.Owner =?= "ligo" && TARGET.GLIDEIN_ResourceName =?= "…
+pelican_static_psu_all     5/2m0s   88       0        never      (TARGET.GLIDEIN_ResourceName =?= "PSU-LIGO")
 
 SKIPPED counts jobs this limit held back. LAST HIT is when it last did so.
+
+Expressions, as the schedd evaluates them (MY is the job, TARGET the matched machine):
+  pelican_static_ligo_ucsd
+    (MY.Owner =?= "ligo" && TARGET.GLIDEIN_ResourceName =?= "UCSD")
+  pelican_static_psu_all
+    (TARGET.GLIDEIN_ResourceName =?= "PSU-LIGO")
 ```
+
+An `ALLOWED` count that stays at 0 while matching jobs run means the expression matches nothing.
 
 You should see one limit per static rule. If you see limits named `pelican_dynamic_*`, you are in `enforcing` mode, not `observing`.
 
@@ -166,8 +175,8 @@ One macro per rule rather than one macro holding all of them, so a rule can be d
 | Key | Meaning |
 |---|---|
 | `user=<owner>` | Job owner. `*` or omitted matches any. |
-| `site=<site>` | Execution site, matched against `PELICAN_MANAGER_SITE_ATTRIBUTE`. `*` or omitted matches any. |
-| `sources=<a,b>` | Only jobs whose `PelicanInputPrefixes` names one of these origins. |
+| `site=<site>` | Execution site: the matched machine's attribute derived from `PELICAN_MANAGER_SITE_ATTRIBUTE` (see [Site attribute](#site-attribute)). `*` or omitted matches any. |
+| `sources=<a,b>` | Only jobs with a `transfer_input_files` URL under one of these prefixes (see below). |
 | `rate=<n>` | Jobs allowed per window. **`rate=0` counts matching starts without blocking any** — useful for sizing a limit before committing to a number. |
 | `window=<dur>` | Rate window; default `60s`, which matches the negotiation cadence. |
 | `expires=<dur>` | Retire the rule this long from now. Default: never. |
@@ -177,7 +186,17 @@ One macro per rule rather than one macro holding all of them, so a rule can be d
 
 Values with spaces must be quoted: `note="incident 4471"`.
 
+A `sources=` prefix matches at a path-component boundary: `osdf:///ospool/ligo` matches `osdf:///ospool/ligo/run1/x.dat`, not `osdf:///ospool/ligo2/x.dat`. The OSDF spellings `osdf:///ns`, `osdf://ns`, `stash:///ns`, `pelican://osg-htc.org/ns` and a bare `/ns` are equivalent, as prefix and as job input. Other URLs match on scheme, host and path. Scheme and host are case-insensitive; the path is not. A prefix may not contain whitespace, `,`, `"`, `\`, `^`, `[` or `]`.
+
 **A malformed rule stops the daemon.** That is deliberate: an admin who believes a limit is in force when a typo silently dropped it is worse off than one whose daemon refuses to start. Check the log if `pelican-man` will not come up.
+
+### Site attribute
+
+`PELICAN_MANAGER_SITE_ATTRIBUTE` names the job-ad attribute that records the execution site, which is what job and transfer history carry. The schedd copies machine attribute `X` into the job as `MachineAttrX0` when `X` is listed in `SYSTEM_JOB_MACHINE_ATTRS`.
+
+A `site=` limit is evaluated against the matched machine ad, so it tests `X` itself: `MachineAttrGLIDEIN_ResourceName0` becomes `TARGET.GLIDEIN_ResourceName`. A name not of the form `MachineAttr<X>0` is used unchanged for both.
+
+The daemon logs the machine attribute at startup. Every 10 minutes, and whenever the rule set changes, it asks the collector whether some machine ad carries each static rule's site; a rule with none gets a `StaticLimitWarning`.
 
 ### Examples
 
@@ -191,8 +210,8 @@ site=PSU-LIGO rate=5 window=2m expires=48h note="ticket 4471"
 # One user everywhere.
 user=cms rate=100 window=60s
 
-# Only jobs pulling from a specific origin.
-user=ligo sources=osdf://ospool/ligo rate=10
+# Only jobs reading inputs from one OSDF namespace.
+user=ligo sources=osdf:///ospool/ligo rate=10
 
 # Count without throttling, to size a future limit.
 site=UNL rate=0 note="measuring before we pick a number"
@@ -358,7 +377,7 @@ All settings come from HTCondor configuration macros, resolved the same way `con
 |---|---|---|
 | `PELICAN_MANAGER_COLLECTOR_HOST` | `COLLECTOR_HOST`, else `localhost:9618` | Collector to advertise to and to locate the schedd through. |
 | `PELICAN_MANAGER_SCHEDD_NAME` | `SCHEDD_NAME` | Which schedd to manage. The bare name is fine — the schedd advertises it as `<name>@<fullhostname>` and both forms match. Empty means "the only schedd in the pool". |
-| `PELICAN_MANAGER_SITE_ATTRIBUTE` | `MachineAttrGLIDEIN_ResourceName0` | Machine attribute naming the execution site. **Set this to whatever your pool actually uses**, or `site=` selectors will never match. |
+| `PELICAN_MANAGER_SITE_ATTRIBUTE` | `MachineAttrGLIDEIN_ResourceName0` | Job-ad attribute naming the execution site, read from job and transfer history. `site=` limits test the machine attribute derived from it; see [Site attribute](#site-attribute). |
 | `PELICAN_MANAGER_EPOCH_DB_ADDRESS` | `PELICAN_MANAGER_RULE_DB_ADDRESS` | Read history from an htcondordb mirror instead of the schedd. `auto` for a local htcondordb, an address-file path, or `host:port` for a remote one. Falls back to the schedd on any error. |
 | `PELICAN_MANAGER_EPOCH_DB_JOB_TABLE` | `history` | Archive table `scheddsync` mirrors the schedd's `HISTORY` file to. |
 | `PELICAN_MANAGER_EPOCH_DB_TRANSFER_TABLE` | `epoch_history` | Archive table `scheddsync` mirrors `JOB_EPOCH_HISTORY` to; the transfer records are here. |
@@ -433,7 +452,7 @@ Attribute references: [summary ads](docs/pelican-summary-ad-attributes.md), [lim
 Check `PelicanManagerLog` for `limit manager init error`. The manager locates the schedd through `PELICAN_MANAGER_COLLECTOR_HOST`; if the collector is unreachable or the schedd name matches nothing, rate limiting is disabled and the daemon otherwise runs normally. `PELICAN_MANAGER_SCHEDD_NAME` may be set to a name no schedd advertises.
 
 **A `site=` rule never matches.**
-`PELICAN_MANAGER_SITE_ATTRIBUTE` almost certainly does not name the attribute your pool uses. Check a real machine ad: `condor_status -l | grep -i site`.
+`pelican-man -rules` prints the machine attribute `site=` tests and warns when no machine ad in the collector defines it or carries the rule's site; the same warning is `StaticLimitWarning` on the rule's `PelicanLimit` ad and an error in `PelicanManagerLog`. Check a real machine ad: `condor_status -af GLIDEIN_ResourceName | sort | uniq -c`.
 
 **`pelican-man` will not start.**
 A malformed rate rule is fatal by design. The log names the offending macro and what it could not parse.

@@ -108,6 +108,11 @@ type limitState struct {
 	// installed anything.
 	jobsAllowed    int64
 	matchesIgnored int64
+
+	// expression is the limit's match expression as the schedd reports it
+	// (JOB and MACHINE rewritten to MY and TARGET); until the first query, the
+	// expression this daemon sent.
+	expression string
 }
 
 // newLimitManager creates a limit manager for the schedd
@@ -171,6 +176,7 @@ func newLimitManager(schedd scheddLimits, daemonName string, siteAttribute strin
 			lastUpdated: time.Now(),
 			rateCount:   limitInfo.RateCount,
 			rateWindow:  window,
+			expression:  limitInfo.Expression,
 		}
 
 		if user, site, ok := parseLimitExpression(limitInfo.Expression, siteAttribute); ok {
@@ -337,10 +343,11 @@ func (m *limitManager) createLimit(ctx context.Context, rule ratelimit.Rule) err
 		lastUpdated: time.Now(),
 		rateCount:   rule.RateCount,
 		rateWindow:  rule.Window(),
+		expression:  rule.ClassAdExpression(m.siteAttribute),
 	}
 
-	m.logger.Infof(htcondorlogging.DestinationGeneral, "created %s limit %s (%s): %d jobs/%s",
-		rule.Origin, uuid, rule.Name, rule.RateCount, rule.Window())
+	m.logger.Infof(htcondorlogging.DestinationGeneral, "created %s limit %s (%s): %d jobs/%s, expression %s",
+		rule.Origin, uuid, rule.Name, rule.RateCount, rule.Window(), rule.ClassAdExpression(m.siteAttribute))
 	return nil
 }
 
@@ -353,6 +360,9 @@ func (m *limitManager) renewLimit(ctx context.Context, existing *limitState, rul
 		return fmt.Errorf("renew startup limit: %w", err)
 	}
 
+	if existing.rule.ClassAdExpression(m.siteAttribute) != rule.ClassAdExpression(m.siteAttribute) {
+		existing.expression = rule.ClassAdExpression(m.siteAttribute)
+	}
 	existing.uuid = uuid
 	existing.rule = rule
 	existing.rateCount = rule.RateCount
@@ -512,6 +522,9 @@ func (m *limitManager) refreshLimitStats(ctx context.Context) error {
 			limit.jobsAllowed = limitInfo.JobsAllowed
 			limit.matchesIgnored = limitInfo.MatchesIgnored
 			limit.jobsSkipped = limitInfo.JobsSkipped
+			if limitInfo.Expression != "" {
+				limit.expression = limitInfo.Expression
+			}
 
 			if limitInfo.LastIgnored > 0 {
 				newLastHit := time.Unix(limitInfo.LastIgnored, 0)
@@ -564,8 +577,11 @@ func (m *limitManager) limitTag() string {
 
 // parseLimitExpression extracts user and site from a limit expression using ClassAd AST parsing
 // Handles both old format: (User == "user" && TARGET.<SiteAttribute> == "site")
-// And new format: (JOB.Owner =?= "user" && stringListMember(...) && TARGET.<SiteAttribute> =?= "site")
+// And new format: (JOB.Owner =?= "user" && regexp(...) && TARGET.<SiteAttribute> =?= "site")
+// siteAttribute is PELICAN_MANAGER_SITE_ATTRIBUTE; the TARGET attribute is the
+// machine attribute derived from it.
 func parseLimitExpression(expr string, siteAttribute string) (user, site string, ok bool) {
+	siteAttribute = ratelimit.MachineSiteAttribute(siteAttribute)
 	// Wrap the expression in a ClassAd format so the parser accepts it
 	// parser.Parse only works with full ClassAd documents
 	wrappedExpr := fmt.Sprintf("[ tmp = %s ]", expr)
@@ -770,6 +786,7 @@ type installedLimit struct {
 	hitCount    int64
 	jobsSkipped int64
 	lastHit     time.Time
+	expression  string
 }
 
 // installedLimits returns every limit this daemon currently has in the schedd.
@@ -795,6 +812,7 @@ func (m *limitManager) installedLimits() []installedLimit {
 			hitCount:    limit.hitCount,
 			jobsSkipped: limit.jobsSkipped,
 			lastHit:     limit.lastHit,
+			expression:  limit.expression,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].rule.Name < out[j].rule.Name })

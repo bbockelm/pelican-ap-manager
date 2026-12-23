@@ -14,6 +14,7 @@ import (
 
 	"github.com/bbockelm/pelican-ap-manager/internal/condor"
 	"github.com/bbockelm/pelican-ap-manager/internal/config"
+	"github.com/bbockelm/pelican-ap-manager/internal/daemon"
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
 	"github.com/bbockelm/pelican-ap-manager/internal/store"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
@@ -147,6 +148,11 @@ func reportLimits(ctx context.Context, condorCfg *condorconfig.Config, w io.Writ
 	}
 
 	out.printf("\nSKIPPED counts jobs this limit held back. LAST HIT is when it last did so.\n")
+
+	out.printf("\nExpressions, as the schedd evaluates them (MY is the job, TARGET the matched machine):\n")
+	for _, l := range limits {
+		out.printf("  %s\n    %s\n", nameOrUUID(l.Name, l.UUID), l.Expression)
+	}
 	return out.err
 }
 
@@ -209,7 +215,50 @@ func reportRules(ctx context.Context, condorCfg *condorconfig.Config, w io.Write
 	if mode == ratelimit.ModeObserving {
 		out.printf("Observing mode withholds dynamic rules; set PELICAN_MANAGER_ENFORCEMENT_MODE = enforcing to apply them.\n")
 	}
+
+	out.printf("\nsite= matches machine attribute TARGET.%s (PELICAN_MANAGER_SITE_ATTRIBUTE = %s).\n",
+		ratelimit.MachineSiteAttribute(cfg.SiteAttribute), cfg.SiteAttribute)
+	out.printf("\nExpressions:\n")
+	for _, r := range rules {
+		out.printf("  %s\n    %s\n", r.Name, r.ClassAdExpression(cfg.SiteAttribute))
+	}
+
+	reportSiteWarnings(ctx, out, cfg, rules)
 	return out.err
+}
+
+// reportSiteWarnings asks the collector whether each site-scoped rule can match
+// any machine, and prints the ones that cannot.
+func reportSiteWarnings(ctx context.Context, out *report, cfg *config.Config, rules []ratelimit.Rule) {
+	var checked []ratelimit.Rule
+	for _, r := range rules {
+		if !r.Disabled {
+			checked = append(checked, r)
+		}
+	}
+	client, err := condor.NewClient(cfg.CollectorHost, cfg.ScheddName, cfg.SiteAttribute)
+	if err != nil {
+		out.printf("\nSite check skipped: %v\n", err)
+		return
+	}
+	probe, ok := client.(condor.StartdProber)
+	if !ok {
+		return
+	}
+	warnings, err := daemon.CheckSiteRules(ctx, probe, cfg.SiteAttribute, checked)
+	if err != nil {
+		out.printf("\nSite check skipped: collector %s: %v\n", cfg.CollectorHost, err)
+		return
+	}
+	if len(warnings) == 0 {
+		return
+	}
+	out.printf("\nWarnings (from the collector's machine ads):\n")
+	for _, r := range checked {
+		if w, ok := warnings[r.Name]; ok {
+			out.printf("  %s: %s\n", r.Name, w)
+		}
+	}
 }
 
 // Status words used by reportRules.

@@ -2,16 +2,34 @@ package ratelimit
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
+// machineAttrCopy matches the job-ad name the schedd gives a machine attribute
+// it copies into the job (SYSTEM_JOB_MACHINE_ATTRS): MachineAttr<X>0 for the
+// most recent match.
+var machineAttrCopy = regexp.MustCompile(`(?i)^MachineAttr(.+)0$`)
+
+// MachineSiteAttribute returns the machine-ad attribute a site= selector is
+// evaluated against, given PELICAN_MANAGER_SITE_ATTRIBUTE. A configured
+// MachineAttr<X>0 is the job-ad copy of machine attribute <X>, so it maps to
+// <X>; any other name is used as-is.
+func MachineSiteAttribute(configured string) string {
+	configured = strings.TrimSpace(configured)
+	if m := machineAttrCopy.FindStringSubmatch(configured); m != nil {
+		return m[1]
+	}
+	return configured
+}
+
 // ClassAdExpression renders the rule's selector as the ClassAd expression the
 // schedd evaluates for each start decision, or returns the operator's raw
-// Expression verbatim when one is set.
+// Expression verbatim when one is set. The schedd evaluates it with JOB (MY)
+// as the job ad and TARGET as the matched machine ad.
 //
-// siteAttribute names the machine attribute carrying the execution site (the
-// PELICAN_MANAGER_SITE_ATTRIBUTE macro); it varies by pool, so it is a
-// parameter rather than a constant.
+// siteAttribute is PELICAN_MANAGER_SITE_ATTRIBUTE; the site clause tests the
+// machine attribute MachineSiteAttribute derives from it.
 //
 // A wildcard (or empty) selector contributes no clause, so a rule scoped only
 // by user matches that user everywhere. A rule with no clauses at all matches
@@ -26,18 +44,10 @@ func (r Rule) ClassAdExpression(siteAttribute string) string {
 		clauses = append(clauses, fmt.Sprintf("JOB.Owner =?= %q", r.User))
 	}
 	if len(r.Sources) > 0 {
-		conditions := make([]string, len(r.Sources))
-		for i, source := range r.Sources {
-			conditions[i] = fmt.Sprintf("stringListMember(%q, JOB.PelicanInputPrefixes ?: \"\")", source)
-		}
-		if len(conditions) == 1 {
-			clauses = append(clauses, conditions[0])
-		} else {
-			clauses = append(clauses, "("+strings.Join(conditions, " || ")+")")
-		}
+		clauses = append(clauses, sourcesClause(r.Sources))
 	}
-	if isSelector(r.Site) && siteAttribute != "" {
-		clauses = append(clauses, fmt.Sprintf("TARGET.%s =?= %q", siteAttribute, r.Site))
+	if attr := MachineSiteAttribute(siteAttribute); isSelector(r.Site) && attr != "" {
+		clauses = append(clauses, fmt.Sprintf("TARGET.%s =?= %q", attr, r.Site))
 	}
 
 	if len(clauses) == 0 {

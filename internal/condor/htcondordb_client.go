@@ -113,6 +113,16 @@ type mirrorClient struct {
 	cancel context.CancelFunc
 }
 
+// AnyStartdAd delegates to the wrapped client: startd ads come from the
+// collector, not the mirror.
+func (m *mirrorClient) AnyStartdAd(ctx context.Context, constraint string) (bool, error) {
+	p, ok := m.schedd.(StartdProber)
+	if !ok {
+		return false, fmt.Errorf("the wrapped client cannot query startd ads")
+	}
+	return p.AnyStartdAd(ctx, constraint)
+}
+
 // ReadinessChecker reports whether a mirrored source is current enough to read.
 // internal/dbready implements it; the interface keeps this package from
 // depending on how that judgement is made.

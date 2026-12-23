@@ -71,6 +71,17 @@ type htcClient struct {
 	cfg *condorconfig.Config
 }
 
+// AnyStartdAd asks the collector for at most one startd ad matching
+// constraint, projected to its name.
+func (c *htcClient) AnyStartdAd(ctx context.Context, constraint string) (bool, error) {
+	ads, _, err := c.collector.QueryAdsWithOptions(ctx, htcondor.StartdAdType, constraint,
+		&htcondor.QueryOptions{Limit: 1, Projection: []string{"Name"}})
+	if err != nil {
+		return false, err
+	}
+	return len(ads) > 0, nil
+}
+
 // LocateSchedd finds the schedd this manager is responsible for and returns a
 // client for it.
 //
