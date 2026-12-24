@@ -2,32 +2,101 @@ package webserver
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/htcondor/golang-htcondor/droppriv"
 	"github.com/htcondor/golang-htcondor/logging"
 	"github.com/htcondor/golang-htcondor/sandbox"
 	"github.com/klauspost/compress/zstd"
 )
 
+// Handlers serves the sandbox API.
+//
+// A sandbox is registered by a local process on the Unix socket, identified by
+// its peer credentials. It may register only jobs whose account -- OsUser, else
+// Owner, the account the sandbox is read and written as -- is its own; root and
+// the account pelican-web runs as may register any job. A TCP connection carries
+// no caller identity, so registration is refused there.
 type Handlers struct {
 	db            *DB
 	logger        *logging.Logger
 	socketPath    string
 	listenAddress string
+
+	// selfUID is the account pelican-web runs as.
+	selfUID int
+	// lookupUID maps an account name to its uid, the way the sandbox
+	// package's account switching does.
+	lookupUID func(ctx context.Context, name string) (int, error)
+	// peerCredentials returns the uid and gid of the process at the other end
+	// of a Unix socket, or -1, -1 for any other connection.
+	peerCredentials func(r *http.Request) (int, int)
+	// switchesAccount reports whether sandbox files are read and written as
+	// the job's account. When not, they are read and written as pelican-web's
+	// own account, which can then serve only its own jobs.
+	switchesAccount func() bool
 }
 
 func NewHandlers(db *DB, logger *logging.Logger, socketPath, listenAddress string) *Handlers {
 	return &Handlers{
-		db:            db,
-		logger:        logger,
-		socketPath:    socketPath,
-		listenAddress: listenAddress,
+		db:              db,
+		logger:          logger,
+		socketPath:      socketPath,
+		listenAddress:   listenAddress,
+		selfUID:         os.Geteuid(),
+		lookupUID:       lookupAccountUID,
+		peerCredentials: func(r *http.Request) (int, int) { return getSocketCredentials(r, logger) },
+		switchesAccount: func() bool { return droppriv.DefaultManager().Enabled() },
 	}
+}
+
+// lookupAccountUID resolves an account with droppriv's lookup, the one the
+// sandbox package uses to switch to it.
+func lookupAccountUID(ctx context.Context, name string) (int, error) {
+	info, err := droppriv.LookupUser(ctx, name)
+	if err != nil {
+		return -1, err
+	}
+	return int(info.UID), nil
+}
+
+// sandboxAccount names the account the sandbox package reads and writes a
+// job's files as: OsUser when the ad has it as a string, else Owner.
+func sandboxAccount(ad *classad.ClassAd) string {
+	if v, ok := classad.GetAs[string](ad, "OsUser"); ok {
+		return strings.TrimSpace(v)
+	}
+	v, _ := classad.GetAs[string](ad, "Owner")
+	return strings.TrimSpace(v)
+}
+
+// authorizeAccount reports whether the process running as uid may have
+// pelican-web read and write the job's files, which it does as the job's
+// account.
+func (h *Handlers) authorizeAccount(ctx context.Context, uid int, ad *classad.ClassAd) error {
+	account := sandboxAccount(ad)
+	if account == "" {
+		return errors.New("the job ad names no OsUser or Owner")
+	}
+	accountUID, err := h.lookupUID(ctx, account)
+	if err != nil {
+		return fmt.Errorf("account %q: %w", account, err)
+	}
+	if !h.switchesAccount() && accountUID != h.selfUID {
+		return fmt.Errorf("account %q (uid %d) is not pelican-web's own (uid %d), and pelican-web is not running as root to switch to it", account, accountUID, h.selfUID)
+	}
+	if uid == 0 || uid == h.selfUID || uid == accountUID {
+		return nil
+	}
+	return fmt.Errorf("uid %d is not account %q (uid %d)", uid, account, accountUID)
 }
 
 type RegisterRequest struct {
@@ -59,14 +128,12 @@ func (h *Handlers) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get UID/GID from Unix socket if available
-	uid, gid := getSocketCredentials(r, h.logger)
-
-	// Registration is only allowed over Unix domain sockets for security
-	// If socket path is configured and we got -1,-1 credentials, reject the request
-	if h.socketPath != "" && (uid < 0 || gid < 0) {
-		h.logger.Errorf(logging.DestinationGeneral, "Registration attempted over non-socket connection, uid=%d gid=%d", uid, gid)
-		http.Error(w, "Registration requires Unix domain socket connection", http.StatusForbidden)
+	// The caller is identified by its Unix socket peer credentials. Any other
+	// connection has no identity to check the job's account against.
+	uid, gid := h.peerCredentials(r)
+	if uid < 0 {
+		h.logger.Errorf(logging.DestinationGeneral, "Refused sandbox registration from %s: registration is served only on the Unix socket (PELICAN_REGISTRATION_SOCKET), whose peer credentials identify the caller", r.RemoteAddr)
+		http.Error(w, "Registration requires a Unix domain socket connection", http.StatusForbidden)
 		return
 	}
 
@@ -86,11 +153,31 @@ func (h *Handlers) HandleRegister(w http.ResponseWriter, r *http.Request) {
 
 	jobID := fmt.Sprintf("%d.%d", req.ClusterId, req.ProcId)
 
+	// The stored ad always carries OsUser, so the sandbox package reads it
+	// rather than falling back to Owner; an empty one would mean pelican-web's
+	// own account.
+	if strings.TrimSpace(req.OsUser) == "" {
+		req.OsUser = req.Owner
+	}
+
 	// Convert JSON to ClassAd format for storage using native marshalling
 	jobAdString, err := classad.Marshal(&req)
 	if err != nil {
 		h.logger.Errorf(logging.DestinationGeneral, "Failed to convert request to ClassAd: %v", err)
 		http.Error(w, "Failed to convert request", http.StatusBadRequest)
+		return
+	}
+
+	// Authorize the ad as stored, which is the ad the sandbox is served from.
+	storedAd, err := classad.Parse(jobAdString)
+	if err != nil {
+		h.logger.Errorf(logging.DestinationGeneral, "Failed to parse job ad for job %s: %v", jobID, err)
+		http.Error(w, "Failed to convert request", http.StatusBadRequest)
+		return
+	}
+	if err := h.authorizeAccount(r.Context(), uid, storedAd); err != nil {
+		h.logger.Errorf(logging.DestinationGeneral, "Refused sandbox registration of job %s from uid %d: %v", jobID, uid, err)
+		http.Error(w, "Forbidden: the job's account is not the caller's", http.StatusForbidden)
 		return
 	}
 
@@ -140,20 +227,12 @@ func (h *Handlers) HandleGetSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Authenticate via bearer token or Unix socket credentials
-	jobAdJSON, ok := h.authenticateRequest(w, r, jobID)
+	jobAd, ok := h.authenticateRequest(w, r, jobID)
 	if !ok {
 		return
 	}
 
 	h.logger.Infof(logging.DestinationGeneral, "Serving input sandbox for job %s", jobID)
-
-	// Parse the job ad from the stored JSON
-	jobAd, err := classad.Parse(jobAdJSON)
-	if err != nil {
-		h.logger.Errorf(logging.DestinationGeneral, "Failed to parse job ad for job %s: %v", jobID, err)
-		http.Error(w, "Failed to parse job ad", http.StatusInternalServerError)
-		return
-	}
 
 	// Determine compression format based on Accept-Encoding header
 	acceptEncoding := r.Header.Get("Accept-Encoding")
@@ -224,16 +303,8 @@ func (h *Handlers) HandlePutSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Authenticate via bearer token or Unix socket credentials
-	jobAdJSON, ok := h.authenticateRequest(w, r, jobID)
+	jobAd, ok := h.authenticateRequest(w, r, jobID)
 	if !ok {
-		return
-	}
-
-	// Parse the job ad from the stored JSON
-	jobAd, err := classad.Parse(jobAdJSON)
-	if err != nil {
-		h.logger.Errorf(logging.DestinationGeneral, "Failed to parse job ad for job %s: %v", jobID, err)
-		http.Error(w, "Failed to parse job ad", http.StatusInternalServerError)
 		return
 	}
 
@@ -280,40 +351,58 @@ func (h *Handlers) HandlePutSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handlers) authenticateRequest(w http.ResponseWriter, r *http.Request, jobID string) (string, bool) {
-	// Try bearer token authentication first
+// authenticateRequest finds the registration a request may use, by bearer
+// token or by Unix socket peer credentials, and returns its job ad. The
+// registration is checked again here, not only when it was made: the
+// registrant must still be allowed the job's account.
+func (h *Handlers) authenticateRequest(w http.ResponseWriter, r *http.Request, jobID string) (*classad.ClassAd, bool) {
+	var (
+		registrantUID int
+		jobAdJSON     string
+	)
 	authHeader := r.Header.Get("Authorization")
 	if strings.HasPrefix(authHeader, "Bearer ") {
 		token := strings.TrimPrefix(authHeader, "Bearer ")
-		validatedJobID, _, _, jobAdJSON, err := h.db.ValidateToken(token)
+		validatedJobID, uid, _, adJSON, err := h.db.ValidateToken(token)
 		if err != nil {
 			h.logger.Errorf(logging.DestinationGeneral, "Invalid token for job %s: %v", jobID, err)
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return "", false
+			return nil, false
 		}
 
 		if validatedJobID != jobID {
 			h.logger.Errorf(logging.DestinationGeneral, "Token job ID mismatch: expected %s, got %s", jobID, validatedJobID)
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return "", false
+			return nil, false
 		}
-		return jobAdJSON, true
-	}
-
-	// Try Unix socket UID/GID authentication
-	uid, gid := getSocketCredentials(r, h.logger)
-	if uid >= 0 {
-		jobAdJSON, err := h.db.ValidateUIDAccess(jobID, uid, gid)
+		registrantUID, jobAdJSON = uid, adJSON
+	} else {
+		uid, gid := h.peerCredentials(r)
+		if uid < 0 {
+			http.Error(w, "Missing or invalid authorization", http.StatusUnauthorized)
+			return nil, false
+		}
+		adJSON, err := h.db.ValidateUIDAccess(jobID, uid, gid)
 		if err != nil {
 			h.logger.Errorf(logging.DestinationGeneral, "UID/GID validation failed for job %s: %v", jobID, err)
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return "", false
+			return nil, false
 		}
-		return jobAdJSON, true
+		registrantUID, jobAdJSON = uid, adJSON
 	}
 
-	http.Error(w, "Missing or invalid authorization", http.StatusUnauthorized)
-	return "", false
+	jobAd, err := classad.Parse(jobAdJSON)
+	if err != nil {
+		h.logger.Errorf(logging.DestinationGeneral, "Failed to parse job ad for job %s: %v", jobID, err)
+		http.Error(w, "Failed to parse job ad", http.StatusInternalServerError)
+		return nil, false
+	}
+	if err := h.authorizeAccount(r.Context(), registrantUID, jobAd); err != nil {
+		h.logger.Errorf(logging.DestinationGeneral, "Refused sandbox access to job %s registered by uid %d: %v", jobID, registrantUID, err)
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return nil, false
+	}
+	return jobAd, true
 }
 
 func extractJobID(path string) string {
