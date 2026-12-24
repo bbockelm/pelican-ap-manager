@@ -159,12 +159,12 @@ func TestOAuthCredDir(t *testing.T) {
 
 func TestHoldConstraint(t *testing.T) {
 	got := HoldConstraint([]HoldTarget{
-		{ID: JobID{1, 0}, TransferInput: "osdf:///ns/a"},
-		{ID: JobID{2, 3}, TransferInput: `in.txt, osdf:///ns/"q"\b`, ContainerImage: "osdf:///ns/i.sif"},
+		{ID: JobID{1, 0}, Owner: "alice", TransferInput: "osdf:///ns/a"},
+		{ID: JobID{2, 3}, Owner: `b"ob`, TransferInput: `in.txt, osdf:///ns/"q"\b`, ContainerImage: "osdf:///ns/i.sif"},
 	})
 	want := `JobStatus == 1 && (` +
-		`(ClusterId == 1 && ProcId == 0 && TransferInput =?= "osdf:///ns/a" && (ContainerImage =?= undefined || ContainerImage =?= "")) || ` +
-		`(ClusterId == 2 && ProcId == 3 && TransferInput =?= "in.txt, osdf:///ns/\"q\"\\b" && ContainerImage =?= "osdf:///ns/i.sif"))`
+		`(ClusterId == 1 && ProcId == 0 && Owner =?= "alice" && TransferInput =?= "osdf:///ns/a" && (ContainerImage =?= undefined || ContainerImage =?= "")) || ` +
+		`(ClusterId == 2 && ProcId == 3 && Owner =?= "b\"ob" && TransferInput =?= "in.txt, osdf:///ns/\"q\"\\b" && ContainerImage =?= "osdf:///ns/i.sif"))`
 	if got != want {
 		t.Errorf("HoldConstraint =\n%s\nwant\n%s", got, want)
 	}

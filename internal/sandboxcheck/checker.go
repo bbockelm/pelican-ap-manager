@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -157,6 +158,7 @@ type JobVerdict struct {
 // across every job and credential that references it. Unlike a job's verdict
 // it ignores the submission-time and confirmation rules: an object every
 // origin reported missing reads not-found here at once.
+
 type URLState struct {
 	State     State
 	Detail    string
@@ -195,6 +197,19 @@ type Config struct {
 	ConfirmDelay time.Duration
 	// HoldLimit caps the jobs held per cycle.
 	HoldLimit int
+	// EnforceUsers limits enforcing mode's holds to jobs of these Owners;
+	// empty means every owner. Other jobs are checked and reported as in
+	// observing mode.
+	EnforceUsers []string
+}
+
+// Enforces reports whether a job of owner is held when its inputs fail: the
+// mode is enforcing and EnforceUsers is empty or lists owner.
+func (c Config) Enforces(owner string) bool {
+	if c.Mode != ModeEnforcing {
+		return false
+	}
+	return len(c.EnforceUsers) == 0 || slices.Contains(c.EnforceUsers, owner)
 }
 
 // DefaultConfig is the configuration's defaults.
@@ -220,6 +235,9 @@ func burstFor(r float64) int {
 	return b
 }
 
+// TopOwners bounds Stats.WouldHoldTopOwners.
+const TopOwners = 10
+
 // Stats is the checker's monitoring summary.
 type Stats struct {
 	Mode      Mode
@@ -234,6 +252,21 @@ type Stats struct {
 	// Last cycle: jobs that justify a hold, by reason (whether or not held).
 	WouldHoldNotFound int
 	WouldHoldDenied   int
+	// Last cycle: distinct owners of those jobs, and the TopOwners owners
+	// with the most of them.
+	WouldHoldOwners    int
+	WouldHoldTopOwners []OwnerCount
+	// Last cycle: jobs that justify a hold and were not held because
+	// EnforceUsers does not list their owner (enforcing mode only).
+	NotEnforcedJobs int
+	// Cumulative since start, counting each job once per verdict (reason and
+	// input), however many cycles it lasts.
+	WouldHoldNotFoundTotal int64
+	WouldHoldDeniedTotal   int64
+	NotEnforcedTotal       int64
+	// Cumulative since start: jobs the schedd held, by reason.
+	HeldNotFoundTotal int64
+	HeldDeniedTotal   int64
 	// Cumulative since start.
 	HeldTotal            int64
 	HoldFailuresTotal    int64
@@ -241,6 +274,14 @@ type Stats struct {
 	ProbesTotal          int64
 	RateLimitedTotal     int64
 	TransientTotal       int64
+}
+
+// OwnerCount is one owner's jobs that justify a hold, by reason.
+type OwnerCount struct {
+	Owner    string
+	Jobs     int
+	NotFound int
+	Denied   int
 }
 
 // Checker validates job inputs. Cycle runs the checks; the query methods and
@@ -268,8 +309,9 @@ type Checker struct {
 	verdicts   map[JobID]JobVerdict
 	byURL      map[string]URLState
 	held       map[JobID]string // job -> signature of the inputs it was held for
-	announced  map[JobID]string
-	stats      Stats
+	// seen holds, per job, the would-hold verdicts already counted and logged.
+	seen  map[JobID]map[string]bool
+	stats Stats
 }
 
 type dirEntry struct {
@@ -312,7 +354,7 @@ func New(cfg Config, prober *Prober, creds CredentialSource, holder Holder, log 
 		verdicts:   map[JobID]JobVerdict{},
 		byURL:      map[string]URLState{},
 		held:       map[JobID]string{},
-		announced:  map[JobID]string{},
+		seen:       map[JobID]map[string]bool{},
 	}
 	c.stats.Mode = cfg.Mode
 	return c
@@ -417,6 +459,7 @@ func (c *Checker) Stats() Stats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.stats
+	s.WouldHoldTopOwners = slices.Clone(c.stats.WouldHoldTopOwners)
 	s.InputStates = make(map[State]int, len(c.stats.InputStates))
 	for k, v := range c.stats.InputStates {
 		s.InputStates[k] = v
@@ -493,9 +536,9 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 			delete(c.held, id)
 		}
 	}
-	for id := range c.announced {
+	for id := range c.seen {
 		if !present[id] {
-			delete(c.announced, id)
+			delete(c.seen, id)
 		}
 	}
 	c.mu.Unlock()
@@ -548,6 +591,7 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 	}
 
 	var holdable []JobVerdict
+	owners := map[string]*OwnerCount{}
 	for id, v := range verdicts {
 		v.Ready = readiness(v.Inputs)
 		verdicts[id] = v
@@ -558,16 +602,38 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 		case NotReady:
 			counts.JobsNotReady++
 			holdable = append(holdable, v)
+			owner := byID[id].Owner
+			oc := owners[owner]
+			if oc == nil {
+				oc = &OwnerCount{Owner: owner}
+				owners[owner] = oc
+			}
+			oc.Jobs++
 			if firstHoldable(v.Inputs).State == StateNotFound {
 				counts.WouldHoldNotFound++
+				oc.NotFound++
 			} else {
 				counts.WouldHoldDenied++
+				oc.Denied++
 			}
 		default:
 			counts.JobsUnknown++
 		}
 	}
 	sort.Slice(holdable, func(a, b int) bool { return lessJob(holdable[a].Job, holdable[b].Job) })
+
+	// Jobs to hold, and the would-hold verdicts seen for the first time.
+	var toHold []JobVerdict
+	for _, v := range holdable {
+		owner := byID[v.Job].Owner
+		enforced := cfg.Enforces(owner)
+		if enforced {
+			toHold = append(toHold, v)
+		} else if cfg.Mode == ModeEnforcing {
+			counts.NotEnforcedJobs++
+		}
+		c.noteWouldHold(v, owner, enforced, cfg)
+	}
 
 	c.mu.Lock()
 	c.verdicts = verdicts
@@ -580,13 +646,32 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 	c.stats.InputStates = counts.InputStates
 	c.stats.WouldHoldNotFound = counts.WouldHoldNotFound
 	c.stats.WouldHoldDenied = counts.WouldHoldDenied
+	c.stats.WouldHoldOwners = len(owners)
+	c.stats.WouldHoldTopOwners = topOwners(owners, TopOwners)
+	c.stats.NotEnforcedJobs = counts.NotEnforcedJobs
 	c.mu.Unlock()
 
 	if cfg.Mode == ModeEnforcing {
-		c.hold(ctx, holdable, byID, cfg)
-	} else {
-		c.announce(holdable)
+		c.hold(ctx, toHold, byID, cfg)
 	}
+}
+
+// topOwners returns the n owners with the most jobs, ties by name.
+func topOwners(owners map[string]*OwnerCount, n int) []OwnerCount {
+	out := make([]OwnerCount, 0, len(owners))
+	for _, oc := range owners {
+		out = append(out, *oc)
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].Jobs != out[b].Jobs {
+			return out[a].Jobs > out[b].Jobs
+		}
+		return out[a].Owner < out[b].Owner
+	})
+	if len(out) > n {
+		out = out[:n]
+	}
+	return out
 }
 
 // expire drops director results past their lifetime, and rounds old enough
@@ -1046,6 +1131,7 @@ func holdReason(w jobInput, iv InputVerdict) string {
 // HoldTarget is a job to hold and the inputs it was checked with.
 type HoldTarget struct {
 	ID             JobID
+	Owner          string
 	TransferInput  string
 	ContainerImage string
 }
@@ -1065,6 +1151,7 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, jobs map[JobI
 	}
 
 	byReason := map[string][]HoldTarget{}
+	classes := map[string]State{}
 	var reasons []string
 	for _, v := range holdable {
 		j := jobs[v.Job]
@@ -1073,8 +1160,9 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, jobs map[JobI
 		}
 		if _, ok := byReason[v.HoldReason]; !ok {
 			reasons = append(reasons, v.HoldReason)
+			classes[v.HoldReason] = firstHoldable(v.Inputs).State
 		}
-		byReason[v.HoldReason] = append(byReason[v.HoldReason], HoldTarget{ID: j.ID, TransferInput: j.TransferInput, ContainerImage: j.ContainerImage})
+		byReason[v.HoldReason] = append(byReason[v.HoldReason], HoldTarget{ID: j.ID, Owner: j.Owner, TransferInput: j.TransferInput, ContainerImage: j.ContainerImage})
 	}
 
 	for _, reason := range reasons {
@@ -1099,6 +1187,11 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, jobs map[JobI
 			c.held[t.ID] = t.TransferInput + "\x00" + t.ContainerImage
 		}
 		c.stats.HeldTotal += int64(n)
+		if classes[reason] == StateNotFound {
+			c.stats.HeldNotFoundTotal += int64(n)
+		} else {
+			c.stats.HeldDeniedTotal += int64(n)
+		}
 		c.mu.Unlock()
 	}
 }
@@ -1108,26 +1201,47 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, jobs map[JobI
 // meanwhile). The jobs are not retried with the same inputs.
 var ErrNothingHeld = errors.New("no job matched the hold constraint")
 
-// announce logs, once per job and reason, the holds observing mode withholds.
-func (c *Checker) announce(holdable []JobVerdict) {
-	for _, v := range holdable {
-		c.mu.Lock()
-		prev := c.announced[v.Job]
-		c.announced[v.Job] = v.HoldReason
-		c.mu.Unlock()
-		if prev != v.HoldReason {
-			c.infof("sandbox validation (observing): would hold job %s: %s", v.Job, v.HoldReason)
+// noteWouldHold counts a would-hold verdict the first time it is seen for a
+// job, and logs it then unless the job is about to be held. A verdict is its
+// reason class and input; the hold reason's text also carries the latest
+// observation time, which changes every round.
+func (c *Checker) noteWouldHold(v JobVerdict, owner string, enforced bool, cfg Config) {
+	iv := firstHoldable(v.Inputs)
+	key := string(iv.State) + "\x00" + iv.URL
+	c.mu.Lock()
+	if c.seen[v.Job] == nil {
+		c.seen[v.Job] = map[string]bool{}
+	}
+	first := !c.seen[v.Job][key]
+	c.seen[v.Job][key] = true
+	if first {
+		if iv.State == StateNotFound {
+			c.stats.WouldHoldNotFoundTotal++
+		} else {
+			c.stats.WouldHoldDeniedTotal++
+		}
+		if !enforced && cfg.Mode == ModeEnforcing {
+			c.stats.NotEnforcedTotal++
 		}
 	}
+	c.mu.Unlock()
+	if !first || enforced {
+		return
+	}
+	if cfg.Mode == ModeEnforcing {
+		c.infof("sandbox validation: not holding job %s (owner %s, %s; owner not in the enforced users): %s", v.Job, owner, iv.State, v.HoldReason)
+		return
+	}
+	c.infof("sandbox validation (observing): would hold job %s (owner %s, %s): %s", v.Job, owner, iv.State, v.HoldReason)
 }
 
-// HoldConstraint selects exactly the targets, only while they are idle and
-// still have the inputs that were checked.
+// HoldConstraint selects exactly the targets, only while they are idle, still
+// have the owner and the inputs that were checked.
 func HoldConstraint(targets []HoldTarget) string {
 	parts := make([]string, len(targets))
 	for i, t := range targets {
-		parts[i] = fmt.Sprintf("(ClusterId == %d && ProcId == %d && %s && %s)",
-			t.ID.Cluster, t.ID.Proc, pinString("TransferInput", t.TransferInput), pinString("ContainerImage", t.ContainerImage))
+		parts[i] = fmt.Sprintf("(ClusterId == %d && ProcId == %d && %s && %s && %s)",
+			t.ID.Cluster, t.ID.Proc, pinString("Owner", t.Owner), pinString("TransferInput", t.TransferInput), pinString("ContainerImage", t.ContainerImage))
 	}
 	return "JobStatus == 1 && (" + strings.Join(parts, " || ") + ")"
 }

@@ -70,8 +70,20 @@ func (s *Service) logSandboxConfig(sv config.SandboxValidation) {
 	if creds == "" {
 		creds = "none (SEC_CREDENTIAL_DIRECTORY_OAUTH unset; protected namespaces are not checked)"
 	}
-	s.Printf("sandbox validation: mode=%s request_rate=%g/s probe=%v ttl=%s confirm_delay=%s hold_limit=%d osdf_discovery=%s federations=%s credentials=%s",
-		sv.Mode, sv.RequestRate, sv.Probe, sv.TTL, sv.ConfirmDelay, sv.HoldLimit, sv.OSDFDiscoveryURL, strings.Join(sv.Federations, ","), creds)
+	s.Printf("sandbox validation: mode=%s holds=%s request_rate=%g/s probe=%v ttl=%s confirm_delay=%s hold_limit=%d osdf_discovery=%s federations=%s credentials=%s",
+		sv.Mode, holdScope(sv.Config), sv.RequestRate, sv.Probe, sv.TTL, sv.ConfirmDelay, sv.HoldLimit, sv.OSDFDiscoveryURL, strings.Join(sv.Federations, ","), creds)
+}
+
+// holdScope says whose jobs the configuration holds.
+func holdScope(cfg sandboxcheck.Config) string {
+	switch {
+	case cfg.Mode != sandboxcheck.ModeEnforcing:
+		return "none"
+	case len(cfg.EnforceUsers) == 0:
+		return "all-owners"
+	default:
+		return "only-owners:" + strings.Join(cfg.EnforceUsers, ",")
+	}
 }
 
 // runSandboxValidation validates idle jobs' inputs every poll interval until
@@ -187,36 +199,57 @@ func (s *Service) buildSandboxValidationAds() []map[string]any {
 	cfg := checker.Config()
 	name := s.sandboxValidationAdName()
 	ad := map[string]any{
-		"Name":                           name,
-		"MyType":                         "PelicanSandboxValidation",
-		"UpdateSequenceNumber":           s.getNextSequence(name),
-		"DaemonStartTime":                s.startTime.Unix(),
-		"ScheddName":                     s.scheddName,
-		"ValidationMode":                 string(st.Mode),
-		"ValidationProbe":                cfg.Probe,
-		"ValidationRequestRate":          cfg.RequestRate,
-		"ValidationConfirmDelay":         int64(cfg.ConfirmDelay / time.Second),
-		"ValidationJobsEvaluated":        st.JobsEvaluated,
-		"ValidationJobsReady":            st.JobsReady,
-		"ValidationJobsNotReady":         st.JobsNotReady,
-		"ValidationJobsUnknown":          st.JobsUnknown,
-		"ValidationWouldHoldNotFound":    st.WouldHoldNotFound,
-		"ValidationWouldHoldDenied":      st.WouldHoldDenied,
-		"ValidationHeldTotal":            st.HeldTotal,
-		"ValidationHoldFailuresTotal":    st.HoldFailuresTotal,
-		"ValidationDirectorQueriesTotal": st.DirectorQueriesTotal,
-		"ValidationProbesTotal":          st.ProbesTotal,
-		"ValidationRateLimitedTotal":     st.RateLimitedTotal,
-		"ValidationTransientErrorsTotal": st.TransientTotal,
+		"Name":                             name,
+		"MyType":                           "PelicanSandboxValidation",
+		"UpdateSequenceNumber":             s.getNextSequence(name),
+		"DaemonStartTime":                  s.startTime.Unix(),
+		"ScheddName":                       s.scheddName,
+		"ValidationMode":                   string(st.Mode),
+		"ValidationProbe":                  cfg.Probe,
+		"ValidationRequestRate":            cfg.RequestRate,
+		"ValidationConfirmDelay":           int64(cfg.ConfirmDelay / time.Second),
+		"ValidationJobsEvaluated":          st.JobsEvaluated,
+		"ValidationJobsReady":              st.JobsReady,
+		"ValidationJobsNotReady":           st.JobsNotReady,
+		"ValidationJobsUnknown":            st.JobsUnknown,
+		"ValidationWouldHoldNotFound":      st.WouldHoldNotFound,
+		"ValidationWouldHoldDenied":        st.WouldHoldDenied,
+		"ValidationWouldHoldOwners":        st.WouldHoldOwners,
+		"ValidationWouldHoldTopOwners":     ownerCountAds(st.WouldHoldTopOwners),
+		"ValidationNotEnforcedJobs":        st.NotEnforcedJobs,
+		"ValidationWouldHoldNotFoundTotal": st.WouldHoldNotFoundTotal,
+		"ValidationWouldHoldDeniedTotal":   st.WouldHoldDeniedTotal,
+		"ValidationNotEnforcedTotal":       st.NotEnforcedTotal,
+		"ValidationHeldNotFoundTotal":      st.HeldNotFoundTotal,
+		"ValidationHeldDeniedTotal":        st.HeldDeniedTotal,
+		"ValidationHeldTotal":              st.HeldTotal,
+		"ValidationHoldFailuresTotal":      st.HoldFailuresTotal,
+		"ValidationDirectorQueriesTotal":   st.DirectorQueriesTotal,
+		"ValidationProbesTotal":            st.ProbesTotal,
+		"ValidationRateLimitedTotal":       st.RateLimitedTotal,
+		"ValidationTransientErrorsTotal":   st.TransientTotal,
 	}
 	if !st.LastCycle.IsZero() {
 		ad["ValidationLastCycle"] = st.LastCycle.Unix()
+	}
+	if len(cfg.EnforceUsers) > 0 {
+		ad["ValidationEnforceUsers"] = strings.Join(cfg.EnforceUsers, ",")
 	}
 	for _, state := range []sandboxcheck.State{sandboxcheck.StateOK, sandboxcheck.StateNotFound,
 		sandboxcheck.StateDenied, sandboxcheck.StateError, sandboxcheck.StatePending, sandboxcheck.StateUnknown} {
 		ad["ValidationInputs"+stateAttrSuffix(state)] = st.InputStates[state]
 	}
 	return []map[string]any{ad}
+}
+
+// ownerCountAds renders the per-owner would-hold counts as a list of nested
+// ads.
+func ownerCountAds(owners []sandboxcheck.OwnerCount) []map[string]any {
+	out := make([]map[string]any, len(owners))
+	for i, o := range owners {
+		out[i] = map[string]any{"Owner": o.Owner, "Jobs": o.Jobs, "NotFound": o.NotFound, "Denied": o.Denied}
+	}
+	return out
 }
 
 func stateAttrSuffix(s sandboxcheck.State) string {

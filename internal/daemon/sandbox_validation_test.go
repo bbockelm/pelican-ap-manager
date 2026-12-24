@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/bbockelm/pelican-ap-manager/internal/config"
 	"github.com/bbockelm/pelican-ap-manager/internal/jobqueue"
 	"github.com/bbockelm/pelican-ap-manager/internal/sandboxcheck"
@@ -59,6 +60,8 @@ func TestSandboxValidationAds(t *testing.T) {
 	// A not-found needs a second observation ConfirmDelay later.
 	time.Sleep(1100 * time.Millisecond)
 	checker.Cycle(context.Background(), sandboxJobs(snapshot))
+	// A verdict that lasts is counted once.
+	checker.Cycle(context.Background(), sandboxJobs(snapshot))
 
 	svc := &Service{logger: testLogger(), scheddName: "ap.example", adSequence: map[string]int{}}
 	svc.SetSandboxChecker(checker, configForTest(cfg))
@@ -69,21 +72,52 @@ func TestSandboxValidationAds(t *testing.T) {
 	}
 	ad := ads[0]
 	want := map[string]any{
-		"MyType":                      "PelicanSandboxValidation",
-		"ValidationMode":              "observing",
-		"ValidationJobsEvaluated":     2,
-		"ValidationJobsReady":         1,
-		"ValidationJobsNotReady":      1,
-		"ValidationWouldHoldNotFound": 1,
-		"ValidationInputsOK":          2,
-		"ValidationInputsNotFound":    1,
-		"ValidationHeldTotal":         int64(0),
-		"ValidationProbesTotal":       int64(3),
-		"ValidationConfirmDelay":      int64(1),
+		"MyType":                           "PelicanSandboxValidation",
+		"ValidationMode":                   "observing",
+		"ValidationJobsEvaluated":          2,
+		"ValidationJobsReady":              1,
+		"ValidationJobsNotReady":           1,
+		"ValidationWouldHoldNotFound":      1,
+		"ValidationInputsOK":               2,
+		"ValidationInputsNotFound":         1,
+		"ValidationHeldTotal":              int64(0),
+		"ValidationProbesTotal":            int64(3),
+		"ValidationConfirmDelay":           int64(1),
+		"ValidationWouldHoldOwners":        1,
+		"ValidationNotEnforcedJobs":        0,
+		"ValidationWouldHoldNotFoundTotal": int64(1),
+		"ValidationWouldHoldDeniedTotal":   int64(0),
+		"ValidationNotEnforcedTotal":       int64(0),
+		"ValidationHeldNotFoundTotal":      int64(0),
+		"ValidationHeldDeniedTotal":        int64(0),
 	}
 	for k, v := range want {
 		if ad[k] != v {
 			t.Errorf("%s = %#v, want %#v", k, ad[k], v)
+		}
+	}
+	if _, ok := ad["ValidationEnforceUsers"]; ok {
+		t.Error("ValidationEnforceUsers set with no enforce list")
+	}
+
+	// The per-owner list reaches the collector as a list of nested ads.
+	cad := classad.New()
+	for k, v := range ad {
+		if err := cad.Set(k, v); err != nil {
+			t.Fatalf("Set(%s): %v", k, err)
+		}
+	}
+	top, ok := cad.Lookup("ValidationWouldHoldTopOwners")
+	if !ok {
+		t.Fatal("ValidationWouldHoldTopOwners missing")
+	}
+	got := top.String()
+	if !strings.HasPrefix(got, "{[") || strings.Count(got, "[") != 1 {
+		t.Errorf("ValidationWouldHoldTopOwners = %s, want a list of one nested ad", got)
+	}
+	for _, field := range []string{`Owner = "alice"`, "Jobs = 1", "NotFound = 1", "Denied = 0"} {
+		if !strings.Contains(got, field) {
+			t.Errorf("ValidationWouldHoldTopOwners = %s, want %s", got, field)
 		}
 	}
 
@@ -131,5 +165,21 @@ func TestSandboxJobs(t *testing.T) {
 	if j.ID != (sandboxcheck.JobID{Cluster: 4, Proc: 2}) || j.QDate.Unix() != 1700000000 || j.OAuthServices != "scitokens" ||
 		j.ContainerImage != "osdf:///ns/img.sif" || j.LastHoldReason != "x" || j.Owner != "bob" || j.Status != 1 {
 		t.Errorf("job = %+v", j)
+	}
+}
+
+func TestHoldScope(t *testing.T) {
+	for _, c := range []struct {
+		mode  sandboxcheck.Mode
+		users []string
+		want  string
+	}{
+		{sandboxcheck.ModeObserving, []string{"alice"}, "none"},
+		{sandboxcheck.ModeEnforcing, nil, "all-owners"},
+		{sandboxcheck.ModeEnforcing, []string{"alice", "bob"}, "only-owners:alice,bob"},
+	} {
+		if got := holdScope(sandboxcheck.Config{Mode: c.mode, EnforceUsers: c.users}); got != c.want {
+			t.Errorf("holdScope(%s, %v) = %q, want %q", c.mode, c.users, got, c.want)
+		}
 	}
 }

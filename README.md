@@ -373,9 +373,20 @@ The rolling working sets stay as JSON payloads. They are the daemon's own scratc
 PELICAN_MANAGER_SANDBOX_VALIDATION = observing   # off | observing | enforcing
 ```
 
-- `observing` (default) checks and reports; it holds nothing. Each job that would be held is logged once: `would hold job <id>: <reason>`.
+- `observing` (default) checks and reports; it holds nothing. Each job that would be held is logged once per verdict: `would hold job <id> (owner <owner>, not-found|denied): <reason>`.
 - `enforcing` holds those jobs.
 - `off` makes no requests.
+
+To roll out holds a few users at a time, list them:
+
+```
+PELICAN_MANAGER_SANDBOX_VALIDATION = enforcing
+PELICAN_MANAGER_SANDBOX_VALIDATION_ENFORCE_USERS = alice, bob
+```
+
+Only jobs whose `Owner` is listed are held. Every other job is still checked, counted and logged as in observing mode (`not holding job <id> (owner <owner>, ...; owner not in the enforced users): <reason>`). Unset or empty means every owner. The daemon logs the scope at startup and on reconfig (`holds=none`, `holds=all-owners` or `holds=only-owners:alice,bob`).
+
+The `PelicanSandboxValidation` ad counts would-hold jobs by reason, by owner (the ten owners with the most), and since start once per job and verdict, alongside the holds made by reason and the jobs left alone because their owner is not listed. See [the attribute reference](docs/pelican-summary-ad-attributes.md#pelicansandboxvalidation-classad-attributes).
 
 For each distinct object URL the daemon asks the federation's director for its origins (`GET <director>/api/v1.0/director/origin/<path>?directread&skipstat`, no credential, redirect not followed; the origins are the redirect target and the `Link` header). It then reads one byte (`Range: bytes=0-0`) from each origin in turn until one returns data. Caches are never consulted. For a namespace that requires a token, the read presents a credential of the job's whose scopes cover the object, or else the one the Pelican plugin would present. Checks are shared by every job with the same (URL, credential); results are reused for `PELICAN_MANAGER_SANDBOX_CHECK_TTL`.
 
@@ -396,7 +407,7 @@ Nothing else holds a job:
 - An expired credential, a missing or unreadable one, or a job with several credentials or a named one.
 - Timeouts, 5xx responses, other director errors (including 401/403), unreachable, DNS or TLS failures. These are retried a minute later.
 
-Holds are by explicit job id with `JobStatus == 1` and the checked `TransferInput` and `ContainerImage` values in the constraint, at most `PELICAN_MANAGER_SANDBOX_HOLD_LIMIT` per cycle. A job whose inputs were edited in the meantime is not held. The hold reason starts with `pelican-man:` and names the URL, the failure and the two observation times. Reasons and advertised errors contain only fixed text, the job's URL and times; server responses go to the debug log. The schedd records `HoldReasonCode = 1` (`JobHeldByUser`) for holds made over `ACT_ON_JOBS`. A job released after such a hold (its `LastHoldReason` starts with `pelican-man:`) is not checked again.
+Holds are by explicit job id with `JobStatus == 1` and the checked `Owner`, `TransferInput` and `ContainerImage` values in the constraint, at most `PELICAN_MANAGER_SANDBOX_HOLD_LIMIT` per cycle. A job whose inputs were edited in the meantime is not held. The hold reason starts with `pelican-man:` and names the URL, the failure and the two observation times. Reasons and advertised errors contain only fixed text, the job's URL and times; server responses go to the debug log. The schedd records `HoldReasonCode = 1` (`JobHeldByUser`) for holds made over `ACT_ON_JOBS`. A job released after such a hold (its `LastHoldReason` starts with `pelican-man:`) is not checked again.
 
 To select these holds, match the code and the prefix. For example, to release them once a fix is in place:
 
@@ -437,6 +448,7 @@ All settings come from HTCondor configuration macros, resolved the same way `con
 | Macro | Default | Meaning |
 |---|---|---|
 | `PELICAN_MANAGER_SANDBOX_VALIDATION` | `observing` | `off`, `observing` (report only) or `enforcing` (hold). |
+| `PELICAN_MANAGER_SANDBOX_VALIDATION_ENFORCE_USERS` | — (every owner) | Job `Owner` names, comma or space separated. In enforcing mode only their jobs are held; other jobs are checked and reported as in observing mode. |
 | `PELICAN_MANAGER_SANDBOX_REQUEST_RATE` | `1` | Director lookups plus origin reads per second, across all jobs. Bursts up to ten seconds' worth, and at least 6. `0` sends none. |
 | `PELICAN_MANAGER_SANDBOX_PROBE` | `true` | Make the 1-byte origin reads. With `false`, nothing is held. |
 | `PELICAN_MANAGER_SANDBOX_CHECK_TTL` | `10m` | How long a result per (URL, credential) is reused. |

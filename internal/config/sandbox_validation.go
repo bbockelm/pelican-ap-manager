@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/bbockelm/pelican-ap-manager/internal/sandboxcheck"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
@@ -18,6 +20,7 @@ const (
 	macroSandboxHoldLimit    = "PELICAN_MANAGER_SANDBOX_HOLD_LIMIT"
 	macroOSDFDiscoveryURL    = "PELICAN_MANAGER_OSDF_DISCOVERY_URL"
 	macroSandboxFederations  = "PELICAN_MANAGER_SANDBOX_FEDERATIONS"
+	macroSandboxEnforceUsers = "PELICAN_MANAGER_SANDBOX_VALIDATION_ENFORCE_USERS"
 	macroCredentialDirectory = "SEC_CREDENTIAL_DIRECTORY_OAUTH"
 )
 
@@ -81,7 +84,7 @@ func loadSandboxValidation(cfg *condorconfig.Config) (SandboxValidation, error) 
 		sv.OSDFDiscoveryURL = strings.TrimSuffix(strings.TrimSpace(v), "/")
 	}
 	if v := firstStringMacro(cfg, macroSandboxFederations); v != "" {
-		for _, f := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+		for _, f := range splitList(v) {
 			h := sandboxcheck.NormalizeFederationHost(f)
 			if h == "" {
 				return sv, fmt.Errorf("invalid %s: %q is not a host", macroSandboxFederations, f)
@@ -92,5 +95,15 @@ func loadSandboxValidation(cfg *condorconfig.Config) (SandboxValidation, error) 
 	if len(sv.Federations) == 0 {
 		sv.Federations = []string{sandboxcheck.NormalizeFederationHost(sv.OSDFDiscoveryURL)}
 	}
+	for _, u := range splitList(firstStringMacro(cfg, macroSandboxEnforceUsers)) {
+		if !slices.Contains(sv.EnforceUsers, u) {
+			sv.EnforceUsers = append(sv.EnforceUsers, u)
+		}
+	}
 	return sv, nil
+}
+
+// splitList splits a list macro on commas and whitespace.
+func splitList(v string) []string {
+	return strings.FieldsFunc(v, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
 }

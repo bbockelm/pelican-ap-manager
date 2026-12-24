@@ -150,6 +150,7 @@ One ad per schedd summarizing input validation.
 | `ScheddName` | String | Schedd the daemon manages |
 | `DaemonStartTime` | Integer | Unix time the daemon started |
 | `ValidationMode` | String | `off`, `observing` or `enforcing` |
+| `ValidationEnforceUsers` | String | `PELICAN_MANAGER_SANDBOX_VALIDATION_ENFORCE_USERS`, comma separated: the only owners whose jobs enforcing mode holds. Absent when unset (every owner) |
 | `ValidationProbe` | Boolean | Whether 1-byte object reads are made |
 | `ValidationRequestRate` | Float | Configured outbound requests per second |
 | `ValidationConfirmDelay` | Integer | Configured seconds between the two observations a hold needs |
@@ -160,6 +161,12 @@ One ad per schedd summarizing input validation.
 | `ValidationJobsUnknown` | Integer | The rest |
 | `ValidationWouldHoldNotFound` | Integer | Last cycle: jobs justifying a hold for a missing object (held or not, per mode and hold limit) |
 | `ValidationWouldHoldDenied` | Integer | Last cycle: jobs justifying a hold for a credential that cannot read an object |
+| `ValidationWouldHoldOwners` | Integer | Last cycle: distinct owners of jobs justifying a hold |
+| `ValidationWouldHoldTopOwners` | List of ads | Last cycle: the 10 owners with the most jobs justifying a hold, most first, each `[ Owner = "<owner>"; Jobs = <n>; NotFound = <n>; Denied = <n> ]` |
+| `ValidationNotEnforcedJobs` | Integer | Last cycle, enforcing mode: jobs justifying a hold that were not held because `ValidationEnforceUsers` does not list their owner |
+| `ValidationWouldHoldNotFoundTotal` | Integer | Since daemon start: jobs that came to justify a hold for a missing object, each counted once per verdict (reason and input), however many cycles it lasts |
+| `ValidationWouldHoldDeniedTotal` | Integer | Since daemon start: the same, for a credential that cannot read an object |
+| `ValidationNotEnforcedTotal` | Integer | Since daemon start: of those, verdicts not acted on because the owner is not in `ValidationEnforceUsers`, counted once per job and verdict |
 | `ValidationInputsOK` | Integer | Last cycle: job inputs in state `ok` |
 | `ValidationInputsNotFound` | Integer | Last cycle: job inputs in state `not-found` (holdable for that job) |
 | `ValidationInputsDenied` | Integer | Last cycle: job inputs in state `denied` |
@@ -167,6 +174,8 @@ One ad per schedd summarizing input validation.
 | `ValidationInputsPending` | Integer | Last cycle: job inputs in state `pending` |
 | `ValidationInputsUnknown` | Integer | Last cycle: job inputs in state `unknown` |
 | `ValidationHeldTotal` | Integer | Jobs held since daemon start |
+| `ValidationHeldNotFoundTotal` | Integer | Of those, jobs held for a missing object |
+| `ValidationHeldDeniedTotal` | Integer | Of those, jobs held for a credential that cannot read an object |
 | `ValidationHoldFailuresTotal` | Integer | Failed hold calls since daemon start |
 | `ValidationDirectorQueriesTotal` | Integer | Director lookups since daemon start |
 | `ValidationProbesTotal` | Integer | 1-byte origin reads since daemon start |

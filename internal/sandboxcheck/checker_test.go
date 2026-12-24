@@ -331,7 +331,7 @@ func TestNotFoundNeedsTwoObservationsAfterSubmission(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("hold calls = %d, want 1", len(calls))
 	}
-	if want := `JobStatus == 1 && ((ClusterId == 10 && ProcId == 0 && TransferInput =?= "osdf:///ns/missing" && (ContainerImage =?= undefined || ContainerImage =?= "")))`; calls[0].constraint != want {
+	if want := `JobStatus == 1 && ((ClusterId == 10 && ProcId == 0 && Owner =?= "alice" && TransferInput =?= "osdf:///ns/missing" && (ContainerImage =?= undefined || ContainerImage =?= "")))`; calls[0].constraint != want {
 		t.Errorf("constraint = %q\nwant %q", calls[0].constraint, want)
 	}
 	if want := "pelican-man: input osdf:///ns/missing does not exist (no origin had it at 2026-12-23T12:00:00Z or at 2026-12-23T12:05:00Z; job submitted 2026-12-23T11:00:00Z)"; calls[0].reason != want {
