@@ -85,7 +85,7 @@ func sampleAds(t *testing.T, hostileText string) []*classad.ClassAd {
 			"MyType": "PelicanLimit", "ScheddName": "ap1.example", "Origin": "static",
 			"RuleName": "gpu_burst", "RuleExpression": `JOB.RequestGpus > 0` + hostileText,
 			"StaticRateLimit": 2, "StaticRateWindow": 30, "StaticLimitActive": false,
-			"StaticLimitError":        "CREATE_STARTUP_LIMIT refused: " + hostileText,
+			"StaticLimitError":        "CREATE_STARTUP_LIMIT refused: expression does not parse: JOB.RequestGpus > 0" + hostileText,
 			"StaticLimitLeaseWarning": "schedd granted 5m0s leases, requested 6h0m0s",
 		}),
 		mustAd(t, map[string]any{
@@ -110,7 +110,7 @@ func sampleAds(t *testing.T, hostileText string) []*classad.ClassAd {
 				{"Time": at(-5 * time.Minute), "Jobs": "1234.0 1234.1", "JobCount": 2, "Held": 2,
 					"Reason": "pelican-man: input osdf:///ospool/ap1/data/bob/run7.tar does not exist" + hostileText},
 				{"Time": at(-2 * time.Hour), "Jobs": "990.0", "JobCount": 25, "Held": 0,
-					"Reason": "pelican-man: credential cannot read osdf:///ligo/frames/H1.gwf", "Error": "schedd: " + hostileText},
+					"Reason": "pelican-man: credential cannot read osdf:///ligo/frames/H1.gwf", "Error": "schedd: hold failed: connection timed out" + hostileText},
 			},
 		}),
 		mustAd(t, map[string]any{
