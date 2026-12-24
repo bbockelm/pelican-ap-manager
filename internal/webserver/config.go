@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	condorconfig "github.com/htcondor/golang-htcondor/config"
+
+	pelicanconfig "github.com/bbockelm/pelican-ap-manager/internal/config"
 )
 
 // Configuration macros for the web server. They keep the PELICAN_MANAGER_
@@ -47,6 +49,10 @@ func LoadConfig(condorCfg *condorconfig.Config) (*ServerConfig, error) {
 		DBPath:         fmt.Sprintf("%s/pelican-web.db", spoolDir),
 		HTCondorConfig: condorCfg,
 	}
+
+	// Where pelican-man's ads are, for the status page: the same collector
+	// and schedd name pelican-man itself uses.
+	cfg.CollectorHost, cfg.ScheddName = pelicanconfig.CollectorAndSchedd(condorCfg)
 
 	if v := macroValue(condorCfg, macroListenAddress); v != "" {
 		cfg.ListenAddress = v

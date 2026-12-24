@@ -32,6 +32,7 @@ Published only on ads with `Origin = "static"`.
 | `RuleSources` | String | Comma-separated source list, when the rule selects on sources. |
 | `RuleExpression` | String | The raw ClassAd expression, for an `expr=` rule. |
 | `RuleNote` | String | The rule's note, when it has one. |
+| `RuleExpiresAt` | Integer (Unix timestamp) | When the rule retires (`expires=`); absent for a rule that does not. |
 | `StaticRateLimit` | Integer | Jobs permitted per window, as installed in the schedd (the rule's rate when not installed). |
 | `StaticRateWindow` | Integer (seconds) | The rate window. |
 | `StaticLimitActive` | Boolean | Whether the schedd applies the limit. `false` when it refused `CREATE_STARTUP_LIMIT`, its limits cannot be read, or the lease ran out without a successful renewal. |

@@ -279,6 +279,9 @@ type Stats struct {
 	ProbesTotal          int64
 	RateLimitedTotal     int64
 	TransientTotal       int64
+	// RecentHolds are the last hold calls, newest first, at most
+	// maxRecentHolds.
+	RecentHolds []HoldRecord
 }
 
 // OwnerCount is one owner's jobs that justify a hold, by reason.
@@ -288,6 +291,26 @@ type OwnerCount struct {
 	NotFound int
 	Denied   int
 }
+
+// HoldRecord is one hold call: the jobs asked for under one reason.
+type HoldRecord struct {
+	At time.Time
+	// Jobs are the jobs asked for, at most maxRecordedJobs of them;
+	// JobCount is how many there were.
+	Jobs     []JobID
+	JobCount int
+	// Held is how many the schedd held.
+	Held   int
+	Reason string
+	// Failure is the category of a failed call (see HoldFailure); empty
+	// when it succeeded. The error's own text goes to the log only.
+	Failure string
+}
+
+const (
+	maxRecentHolds  = 20
+	maxRecordedJobs = 20
+)
 
 // Checker validates job inputs. Cycle runs the checks; the query methods and
 // SetConfig/SetSources are safe to call concurrently with it and do not wait
@@ -471,7 +494,21 @@ func (c *Checker) Stats() Stats {
 	for k, v := range c.stats.InputStates {
 		s.InputStates[k] = v
 	}
+	s.RecentHolds = slices.Clone(c.stats.RecentHolds)
 	return s
+}
+
+// recordHold adds a hold call to RecentHolds. Caller holds c.mu.
+func (c *Checker) recordHold(ids []JobID, reason string, held int, err error) {
+	rec := HoldRecord{At: c.now(), JobCount: len(ids), Held: held, Reason: reason,
+		Jobs: slices.Clone(ids[:min(len(ids), maxRecordedJobs)])}
+	if err != nil {
+		rec.Failure = HoldFailure(err)
+	}
+	c.stats.RecentHolds = append([]HoldRecord{rec}, c.stats.RecentHolds...)
+	if len(c.stats.RecentHolds) > maxRecentHolds {
+		c.stats.RecentHolds = c.stats.RecentHolds[:maxRecentHolds]
+	}
 }
 
 // jobInput pairs a job with one of its inputs.
@@ -1230,6 +1267,9 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, jobs map[JobI
 		}
 		c.infof("sandbox validation: holding job(s) %s: %s", jobList(ids), reason)
 		n, err := c.holder.HoldJobs(ctx, HoldConstraint(targets), reason)
+		c.mu.Lock()
+		c.recordHold(ids, reason, n, err)
+		c.mu.Unlock()
 		if err != nil {
 			c.bump(func(s *Stats) { s.HoldFailuresTotal++ })
 			c.infof("sandbox validation: hold of job(s) %s failed: %v", jobList(ids), err)
@@ -1257,6 +1297,42 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, jobs map[JobI
 // example, every job had started running or had its inputs edited
 // meanwhile). The jobs are not retried with the same inputs.
 var ErrNothingHeld = errors.New("no job matched the hold constraint")
+
+// ErrLocateSchedd is returned by a Holder that could not find the schedd.
+var ErrLocateSchedd = errors.New("could not locate the schedd")
+
+// ErrHoldDenied is returned by a Holder when the schedd refused the hold
+// for lack of authorization.
+var ErrHoldDenied = errors.New("the schedd refused the hold")
+
+// Hold failure categories, as HoldFailure reports them.
+const (
+	HoldFailureLocate      = "locate-failed"
+	HoldFailureDenied      = "denied"
+	HoldFailureNothingHeld = "nothing-held"
+	HoldFailureTimeout     = "timeout"
+	HoldFailureError       = "error"
+)
+
+// HoldFailure names the category of a failed hold call from the error's type
+// or sentinel. The category, not the error's text, is what is published:
+// that text can carry what a remote server said.
+func HoldFailure(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrNothingHeld):
+		return HoldFailureNothingHeld
+	case errors.Is(err, ErrHoldDenied):
+		return HoldFailureDenied
+	case errors.Is(err, ErrLocateSchedd):
+		return HoldFailureLocate
+	case errors.Is(err, context.DeadlineExceeded):
+		return HoldFailureTimeout
+	default:
+		return HoldFailureError
+	}
+}
 
 // noteWouldHold counts a would-hold verdict the first time it is seen for a
 // job, and logs it then unless the job is about to be held. A verdict is its

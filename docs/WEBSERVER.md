@@ -160,6 +160,31 @@ Upload the output sandbox for a job as a gzipped tarball. The tarball is extract
 - Thread-local privilege transitions ensure isolation
 - Root privileges are never used for actual file I/O
 
+## Status page
+
+`GET /status` is a read-only page showing what `pelican-man` advertises to the collector for this schedd:
+
+- **Health**: `pelican-man` version, last advertise time, and the mode of rate limiting, sandbox validation and the shadow hook (from the `PelicanManager` ad).
+- **Rate limits**: static and dynamic limits with their expression, rate, installed state, expiry, counters and warnings (from `PelicanLimit` ads).
+- **Sandbox validation**: job and input counts, recent holds, and sandboxes with a validation state (from the `PelicanSandboxValidation` and `PelicanSandbox` ads).
+- **Shadow hook**: answers by status, inputs, checksum outcomes and latency (from the `PelicanShadowHook` ad).
+
+The attributes are listed in [pelican-summary-ad-attributes.md](pelican-summary-ad-attributes.md) and [pelican-limit-ad-attributes.md](pelican-limit-ad-attributes.md). `pelican-web` queries `COLLECTOR_HOST` (or `PELICAN_MANAGER_COLLECTOR_HOST`) for only the attributes the page shows, at most once every 10 seconds; page loads in that time share the result.
+
+Access:
+
+- On the Unix socket the caller is the peer's account: `curl --unix-socket $(condor_config_val PELICAN_REGISTRATION_SOCKET) -k https://localhost/status` (the socket serves TLS).
+- Over TCP the caller is whoever the `/api/` mount authenticates (bearer token or browser session).
+- The caller must be a queue super user as the schedd sees it:
+  - `QUEUE_SUPER_USERS` is read the way the schedd reads it: `SCHEDD.QUEUE_SUPER_USERS` if set, else the plain value. A `PELICAN_WEB.QUEUE_SUPER_USERS` value is ignored.
+  - A name without a domain is in `UID_DOMAIN`, so `alice` and `alice@$(UID_DOMAIN)` match each other in either direction. Domains compare without case, and one that is a dotted prefix of the other matches it.
+  - A `%group` entry matches a caller in `UID_DOMAIN` whose account the group lists as a member. A member's primary group does not count, as in the schedd.
+  - The account the schedd runs as is a super user unless `PERSONAL_CONDOR_IS_SUPER_USER` is false. That account is `CONDOR_IDS`, else `condor`.
+  - `condor@child`, `condor@parent` and `condor@family` are the daemons' own session identities and never match.
+  - A Unix socket peer is matched by uid, so an account in SSSD or LDAP matches its name in the list. A `%group` entry needs the peer's account name, which a release build (no cgo) reads only from `/etc/passwd`. A peer whose account is only in SSSD or LDAP is therefore not matched by `%group`. List it by name instead.
+- An unauthenticated caller gets 401; an authenticated caller not in the list gets 403.
+- The page's script and stylesheet under `/status/static/` hold no data and are served to anyone.
+
 ## Database
 
 The web server uses SQLite to store:

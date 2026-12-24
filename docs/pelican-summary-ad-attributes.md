@@ -183,6 +183,7 @@ One ad per schedd summarizing input validation.
 | `ValidationProbesTotal` | Integer | 1-byte origin reads since daemon start |
 | `ValidationRateLimitedTotal` | Integer | Checks deferred by the request rate since daemon start |
 | `ValidationTransientErrorsTotal` | Integer | Checks that ended in a transient failure since daemon start |
+| `ValidationRecentHolds` | List of ClassAds | The last 20 hold calls, newest first; absent before the first. Each has `Time` (Unix time), `Jobs` (space-separated job IDs, at most 20), `JobCount` (jobs asked for), `Held` (jobs the schedd held), `Reason` (the hold reason) and, when the call failed, `Failure`: `locate-failed` (the schedd could not be located), `denied` (the schedd refused the hold), `nothing-held` (no job matched: they started or changed meanwhile), `timeout`, or `error` (anything else). The error itself is in pelican-man's log |
 
 # PelicanShadowHook ClassAd Attributes
 
@@ -210,3 +211,37 @@ One ad per schedd counting the shadow hook API's work. Counters are since daemon
 | `HookRateLimitedTotal` | Integer | Outbound requests not made because the rate limit would pass the deadline |
 | `HookOutboundRequestsTotal` | Integer | Outbound requests made |
 | `HookHintNotHonoredTotal` | Integer | Director answers that ignored the EP's location hint |
+| `HookAnswersOKTotal` | Integer | Answers with status `ok` |
+| `HookAnswersPartialTotal` | Integer | Answers with status `partial`: the time budget ran out |
+| `HookAnswersFailedTotal` | Integer | Answers with status `failed`: a provable checksum mismatch |
+| `HookAnswersDeniedTotal` | Integer | Answers with status `denied` |
+| `HookAnswersUnknownJobTotal` | Integer | Answers with status `unknown-job` |
+| `HookAnswersErrorTotal` | Integer | Answers with status `error` |
+| `HookInputsTotal` | Integer | Single-object Pelican inputs prepared |
+| `HookChecksumsReportedTotal` | Integer | Objects answered with an origin checksum |
+| `HookChecksumLookupsFailedTotal` | Integer | Origin checksum lookups that ended without a checksum (error, or origins disagreeing) |
+| `HookLastAnswerTime` | Integer | Unix time of the last answer; absent before the first |
+| `HookLatencySamples` | Integer | Answers the latency attributes cover: the last 1000 at most |
+| `HookLatencyP50Seconds` | Float | Median seconds from a request's arrival to its answer; absent before the first answer |
+| `HookLatencyP90Seconds` | Float | 90th percentile of the same |
+| `HookLatencyMaxSeconds` | Float | Longest of the same |
+
+The `unavailable` status is the hook's own, sent when it cannot reach `pelican-man`; it is not counted here.
+
+# PelicanManager ClassAd Attributes
+
+One ad per schedd describing the daemon itself, published every advertise cycle.
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `MyType` | String | Always `"PelicanManager"` |
+| `Name` | String | `pelican-man@<schedd>` |
+| `ScheddName` | String | Schedd the daemon manages |
+| `DaemonStartTime` | Integer | Unix time the daemon started |
+| `PelicanManagerVersion` | String | The daemon's version |
+| `LastAdvertiseTime` | Integer | Unix time this ad was built |
+| `AdvertiseInterval` | Integer | Configured seconds between advertise cycles |
+| `PollInterval` | Integer | Configured seconds between poll cycles |
+| `RateLimitMode` | String | `PELICAN_MANAGER_ENFORCEMENT_MODE`: `enforcing` or `observing` |
+| `SandboxValidationMode` | String | `off`, `observing` or `enforcing` |
+| `ShadowHookMode` | String | `on` when the shadow hook API is served, else `off` |

@@ -13,6 +13,8 @@ import (
 
 	htcondorconfig "github.com/htcondor/golang-htcondor/config"
 	htcondorlogging "github.com/htcondor/golang-htcondor/logging"
+
+	"github.com/bbockelm/pelican-ap-manager/internal/statuspage"
 	"github.com/htcondor/golang-htcondor/webapi/httpserver"
 )
 
@@ -28,6 +30,10 @@ type ServerConfig struct {
 	Logger         *htcondorlogging.Logger
 	HTCondorConfig *htcondorconfig.Config
 	ScheddAddr     string
+	// CollectorHost and ScheddName locate pelican-man's ads for the status
+	// page: the collector it advertises to and the ScheddName it publishes.
+	CollectorHost string
+	ScheddName    string
 }
 
 type Server struct {
@@ -148,6 +154,16 @@ func NewServerWithConfig(config *ServerConfig) (*Server, error) {
 		logger.Infof(htcondorlogging.DestinationGeneral, "Mounting golang-htcondor HTTP API at /api/")
 		mux.Handle("/api/", htcondorHandler)
 	}
+
+	// The administrators' status page. Its identity comes from the Unix
+	// socket peer or from the API's own authentication.
+	var api http.Handler
+	if htcondorHandler != nil {
+		api = htcondorHandler
+	}
+	status := newStatusPage(config, htcondorConfig, api, logger)
+	mux.Handle(statuspage.Path, status)
+	mux.Handle(statuspage.Path+"/", status)
 
 	srv := &Server{
 		db:              db,

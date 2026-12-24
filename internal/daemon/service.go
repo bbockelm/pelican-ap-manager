@@ -77,6 +77,9 @@ type Service struct {
 	shadowHook       *hookapi.Preparer
 	shadowHookSocket string
 
+	// version is what the PelicanManager ad reports. Guarded by ruleMu.
+	version string
+
 	// mode decides what the service does with the limits it derives:
 	// ModeEnforcing installs them, ModeObserving computes and publishes them
 	// but installs only the operator's static rules. Guarded by ruleMu because
@@ -630,7 +633,8 @@ func (s *Service) advertiseOnce() {
 	s.updateScheddLimits()
 	s.checkSiteRules()
 
-	ads := s.buildSummaryAds()
+	ads := []map[string]any{s.buildManagerAd(time.Now())}
+	ads = append(ads, s.buildSummaryAds()...)
 	ads = append(ads, s.buildLimitAds()...)
 	ads = append(ads, s.buildSandboxValidationAds()...)
 	ads = append(ads, s.buildShadowHookAds()...)
@@ -2276,6 +2280,9 @@ func (s *Service) buildStaticLimitAds() []map[string]any {
 		}
 		if lim.rule.Note != "" {
 			ad["RuleNote"] = lim.rule.Note
+		}
+		if !lim.rule.ExpiresAt.IsZero() {
+			ad["RuleExpiresAt"] = lim.rule.ExpiresAt.Unix()
 		}
 		ads = append(ads, ad)
 	}

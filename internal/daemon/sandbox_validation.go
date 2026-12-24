@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bbockelm/cedar/security"
 	"github.com/bbockelm/pelican-ap-manager/internal/condor"
 	"github.com/bbockelm/pelican-ap-manager/internal/config"
 	"github.com/bbockelm/pelican-ap-manager/internal/jobqueue"
@@ -235,6 +236,9 @@ func (s *Service) buildSandboxValidationAds() []map[string]any {
 	if len(cfg.EnforceUsers) > 0 {
 		ad["ValidationEnforceUsers"] = strings.Join(cfg.EnforceUsers, ",")
 	}
+	if len(st.RecentHolds) > 0 {
+		ad["ValidationRecentHolds"] = recentHoldAds(st.RecentHolds)
+	}
 	for _, state := range []sandboxcheck.State{sandboxcheck.StateOK, sandboxcheck.StateNotFound,
 		sandboxcheck.StateDenied, sandboxcheck.StateError, sandboxcheck.StatePending, sandboxcheck.StateUnknown} {
 		ad["ValidationInputs"+stateAttrSuffix(state)] = st.InputStates[state]
@@ -248,6 +252,30 @@ func ownerCountAds(owners []sandboxcheck.OwnerCount) []map[string]any {
 	out := make([]map[string]any, len(owners))
 	for i, o := range owners {
 		out[i] = map[string]any{"Owner": o.Owner, "Jobs": o.Jobs, "NotFound": o.NotFound, "Denied": o.Denied}
+	}
+	return out
+}
+
+// recentHoldAds renders hold records as nested ads for
+// ValidationRecentHolds.
+func recentHoldAds(holds []sandboxcheck.HoldRecord) []map[string]any {
+	out := make([]map[string]any, 0, len(holds))
+	for _, h := range holds {
+		ids := make([]string, len(h.Jobs))
+		for i, id := range h.Jobs {
+			ids[i] = id.String()
+		}
+		rec := map[string]any{
+			"Time":     h.At.Unix(),
+			"Jobs":     strings.Join(ids, " "),
+			"JobCount": h.JobCount,
+			"Held":     h.Held,
+			"Reason":   h.Reason,
+		}
+		if h.Failure != "" {
+			rec["Failure"] = h.Failure
+		}
+		out = append(out, rec)
 	}
 	return out
 }
@@ -284,20 +312,32 @@ type ScheddHolder struct {
 
 // HoldJobs implements sandboxcheck.Holder. The schedd sets HoldReasonCode 1
 // (JobHeldByUser) on holds made with ACT_ON_JOBS; the reason string carries
-// the cause.
+// the cause. Errors wrap the sandboxcheck sentinel for their category.
 func (h ScheddHolder) HoldJobs(ctx context.Context, constraint, reason string) (int, error) {
 	schedd, err := h.Client.LocateSchedd(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("locating schedd: %w", err)
+		return 0, fmt.Errorf("%w: %w", sandboxcheck.ErrLocateSchedd, err)
 	}
 	res, err := schedd.HoldJobs(ctx, constraint, reason)
 	if err != nil {
-		if errors.Is(err, htcondor.ErrNoJobsMatched) {
-			return 0, fmt.Errorf("%w: %v", sandboxcheck.ErrNothingHeld, err)
-		}
-		return 0, err
+		return 0, classifyHoldError(err)
 	}
 	return res.Success, nil
+}
+
+// classifyHoldError wraps a failed hold's error in the sandboxcheck sentinel
+// for its category.
+func classifyHoldError(err error) error {
+	var refused *htcondor.JobActionRefusedError
+	var authz *security.AuthorizationError
+	switch {
+	case errors.Is(err, htcondor.ErrNoJobsMatched):
+		return fmt.Errorf("%w: %w", sandboxcheck.ErrNothingHeld, err)
+	case errors.As(err, &refused) && refused.Results != nil && refused.Results.PermissionDenied > 0,
+		errors.As(err, &authz) && authz.ReturnCode == "DENIED", htcondor.IsDaemonFallbackRefused(err):
+		return fmt.Errorf("%w: %w", sandboxcheck.ErrHoldDenied, err)
+	}
+	return err
 }
 
 // CheckerLogger adapts the daemon log for the checker.
