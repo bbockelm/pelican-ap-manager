@@ -1,0 +1,68 @@
+# Package definition for pelican-ap-manager, built by `make rpm`.
+name: pelican-ap-manager
+arch: ${PKG_ARCH}
+platform: linux
+version: ${PKG_VERSION}
+release: ${PKG_RELEASE}
+version_schema: none
+section: net
+priority: optional
+maintainer: ${PKG_MAINTAINER}
+description: |
+  Pelican transfer management for an HTCondor access point.
+
+  pelican-man reads the schedd's transfer and job history, advertises
+  per-user, per-site transfer statistics to the collector, and installs
+  schedd startup limits. pelican-web serves the sandbox API for the Pelican
+  transfer plugin and the HTCondor REST API. Both run as DaemonCore daemons
+  under condor_master. Installing the package does not enable them.
+vendor: ${PKG_VENDOR}
+homepage: https://github.com/bbockelm/pelican-ap-manager
+license: Apache-2.0
+
+depends:
+  # Started by condor_master and reads the pool configuration.
+  - condor
+
+contents:
+  # Staged by `make rpm` (PKG_STAGE): nfpm expands environment variables in
+  # scalar fields but globs contents.src literally, so these paths repeat
+  # PKG_STAGE from the Makefile.
+  - src: packaging/staging/sbin/pelican-man
+    dst: /usr/sbin/pelican-man
+    file_info:
+      mode: 0755
+  - src: packaging/staging/sbin/pelican-web
+    dst: /usr/sbin/pelican-web
+    file_info:
+      mode: 0755
+
+  # Helpers run by HTCondor rather than by condor_master or an admin. The
+  # package owns the directory; the Makefile's PKG_LIBEXEC_CMDS fills it.
+  - src: packaging/staging/libexec
+    dst: /usr/libexec/pelican-ap-manager
+    type: tree
+    file_info:
+      mode: 0755
+
+  - src: packaging/99-pelican-manager.conf
+    dst: /etc/condor/config.d/99-pelican-manager.conf
+    type: config|noreplace
+    file_info:
+      mode: 0644
+
+  - src: README.md
+    dst: /usr/share/doc/pelican-ap-manager/README.md
+    type: doc
+    file_info:
+      mode: 0644
+
+  - src: LICENSE
+    dst: /usr/share/licenses/pelican-ap-manager/LICENSE
+    type: license
+    file_info:
+      mode: 0644
+
+rpm:
+  group: System Environment/Daemons
+  compression: gzip

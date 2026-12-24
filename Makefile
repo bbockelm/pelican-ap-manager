@@ -137,3 +137,49 @@ run-ap40:
 	GOFLAGS= go run -tags condor ./cmd/pelican-man \
 		-collector cm-1.ospool.osg-htc.org:9618 \
 		-schedd ap40.uw.osg-htc.org
+
+# --- RPM packaging -------------------------------------------------------
+
+NFPM     ?= nfpm
+PKG_ARCH ?= $(shell go env GOARCH)
+PKG_DIR  ?= dist
+# Where the payload is assembled for nfpm. Not derived from PKG_DIR and not
+# overridable: nfpm globs contents.src literally, so packaging/nfpm.yaml
+# spells this path out and the two must agree.
+PKG_STAGE := packaging/staging
+PKG_MAINTAINER ?= Brian Bockelman <bbockelman@morgridge.org>
+PKG_VENDOR     ?= HTCondor / PATh
+# Daemons, installed in /usr/sbin. Each also needs an entry in nfpm.yaml.
+PKG_SBIN_CMDS := ./cmd/pelican-man ./cmd/pelican-web
+# Helpers, installed in /usr/libexec/pelican-ap-manager. nfpm.yaml takes the
+# whole directory, so a helper needs only to be listed here.
+PKG_LIBEXEC_CMDS :=
+
+.PHONY: rpm-build rpm
+
+rpm-build: ## Cross-build every packaged binary into $(PKG_STAGE) for PKG_ARCH
+	@rm -rf $(PKG_STAGE) && mkdir -p $(PKG_STAGE)/sbin $(PKG_STAGE)/libexec
+	@echo "Building pelican-ap-manager $(VERSION) for linux/$(PKG_ARCH)..."
+	@GOOS=linux GOARCH=$(PKG_ARCH) CGO_ENABLED=0 $(GOENV) $(GO) build -trimpath \
+		-ldflags '-s -w $(LDFLAGS)' -o $(PKG_STAGE)/sbin/ $(PKG_SBIN_CMDS)
+	$(if $(strip $(PKG_LIBEXEC_CMDS)),@GOOS=linux GOARCH=$(PKG_ARCH) CGO_ENABLED=0 $(GOENV) $(GO) build -trimpath \
+		-ldflags '-s -w $(LDFLAGS)' -o $(PKG_STAGE)/libexec/ $(PKG_LIBEXEC_CMDS))
+	@ls -1R $(PKG_STAGE)
+
+rpm: rpm-build ## Build an RPM for linux/$(PKG_ARCH) (PKG_ARCH=amd64|arm64)
+	@command -v $(NFPM) >/dev/null 2>&1 || { \
+		echo "nfpm not found. Build the pinned version:"; \
+		echo "  (cd .github/tools && GOWORK=off go build -o \"$$HOME/go/bin/nfpm\" github.com/goreleaser/nfpm/v2/cmd/nfpm)"; \
+		echo "or point NFPM at one you already have: make rpm NFPM=/path/to/nfpm"; \
+		exit 1; }
+	# nfpm writes to --target as a FILE unless the path is an existing
+	# directory, so this has to exist before it runs.
+	@mkdir -p $(PKG_DIR)
+	@set -e; \
+	set -- $$(packaging/rpm-version.sh "$(VERSION)"); \
+	PKG_VERSION=$$1; PKG_RELEASE=$$2; \
+	echo "Packaging pelican-ap-manager $$PKG_VERSION-$$PKG_RELEASE ($(PKG_ARCH))..."; \
+	PKG_VERSION=$$PKG_VERSION PKG_RELEASE=$$PKG_RELEASE PKG_ARCH=$(PKG_ARCH) \
+	PKG_MAINTAINER="$(PKG_MAINTAINER)" PKG_VENDOR="$(PKG_VENDOR)" \
+		$(NFPM) package --config packaging/nfpm.yaml --packager rpm --target $(PKG_DIR)
+	@ls -1 $(PKG_DIR)/*.rpm
