@@ -154,6 +154,7 @@ func (s *Service) checkSiteRules() {
 		s.Printf("site attribute check: collector query failed (will retry): %v", err)
 		return
 	}
+	previous := s.siteWarnings
 	s.siteWarnings, s.siteCheckKey, s.siteCheckedAt = warnings, key, time.Now()
 	s.siteChecked = current
 	if attrWarning != "" && attrWarning != s.siteAttrWarning {
@@ -161,9 +162,13 @@ func (s *Service) checkSiteRules() {
 	}
 	s.siteAttrWarning = attrWarning
 
+	// A warning is logged when it first appears or changes, not on every
+	// check; the ads carry it for as long as it holds.
 	names := make([]string, 0, len(warnings))
-	for name := range warnings {
-		names = append(names, name)
+	for name, w := range warnings {
+		if previous[name] != w {
+			names = append(names, name)
+		}
 	}
 	sort.Strings(names)
 	for _, name := range names {

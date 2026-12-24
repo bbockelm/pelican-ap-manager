@@ -134,3 +134,42 @@ func TestStaticLimitAdCarriesExpressionAndWarning(t *testing.T) {
 		t.Errorf("site check re-queried the collector within %s", siteCheckInterval)
 	}
 }
+
+// TestSiteWarningLoggedOnChange: a site warning that holds across checks is
+// logged once, and again only after it clears and returns.
+func TestSiteWarningLoggedOnChange(t *testing.T) {
+	f := newFakeSchedd()
+	m := newTestLimitManager(t, f)
+	logger, count := fileLogger(t)
+	m.logger = logger
+	m.siteAttribute = "MachineAttrGLIDEIN_ResourceName0"
+	c := &fakeCollector{machines: []string{`GLIDEIN_ResourceName = "UCSD"`}}
+	svc := &Service{limitMgr: m, condor: c, siteAttribute: m.siteAttribute, logger: logger,
+		scheddName: "ap2101", startTime: time.Now(), adSequence: map[string]int{}}
+
+	rules := []ratelimit.Rule{
+		{Name: "nowhere", Origin: ratelimit.OriginStatic, Site: "NOWHERE", RateCount: 1, RateWindow: time.Minute},
+	}
+	if err := m.reconcile(context.Background(), rules); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	recheck := func() {
+		svc.siteCheckedAt = time.Now().Add(-2 * siteCheckInterval)
+		svc.checkSiteRules()
+	}
+
+	svc.checkSiteRules()
+	recheck()
+	recheck()
+	if n := count("static rule nowhere"); n != 1 {
+		t.Fatalf("unchanged warning logged %d times over three checks, want 1", n)
+	}
+
+	c.machines = append(c.machines, `GLIDEIN_ResourceName = "NOWHERE"`)
+	recheck()
+	c.machines = c.machines[:1]
+	recheck()
+	if n := count("static rule nowhere"); n != 2 {
+		t.Errorf("warning that cleared and returned logged %d times in all, want 2", n)
+	}
+}
