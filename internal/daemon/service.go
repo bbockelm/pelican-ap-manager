@@ -21,6 +21,7 @@ import (
 	"github.com/bbockelm/pelican-ap-manager/internal/director"
 	"github.com/bbockelm/pelican-ap-manager/internal/jobqueue"
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
+	"github.com/bbockelm/pelican-ap-manager/internal/sandboxcheck"
 	"github.com/bbockelm/pelican-ap-manager/internal/state"
 	"github.com/bbockelm/pelican-ap-manager/internal/stats"
 	"github.com/bbockelm/pelican-ap-manager/internal/store"
@@ -64,6 +65,11 @@ type Service struct {
 	schedd            *htcondor.Schedd
 	adSequence        map[string]int // tracks UpdateSequenceNumber per ad Name
 	outlierFile       *os.File       // file for logging transfer outliers
+
+	// sandbox validates idle jobs' Pelican inputs; nil when disabled. Guarded
+	// by ruleMu.
+	sandbox    *sandboxcheck.Checker
+	sandboxCfg config.SandboxValidation
 
 	// mode decides what the service does with the limits it derives:
 	// ModeEnforcing installs them, ModeObserving computes and publishes them
@@ -247,6 +253,8 @@ func (s *Service) Run(ctx context.Context) error {
 		earlyC = earlyTicker.C
 	}
 	pending := false
+
+	go s.runSandboxValidation(ctx)
 
 	// Advertise immediately on startup
 	s.advertiseOnce()
@@ -618,6 +626,7 @@ func (s *Service) advertiseOnce() {
 
 	ads := s.buildSummaryAds()
 	ads = append(ads, s.buildLimitAds()...)
+	ads = append(ads, s.buildSandboxValidationAds()...)
 
 	// The info file is written even with nothing to say. It is a local snapshot
 	// of what the daemon currently believes, and "currently nothing" is an
@@ -1173,12 +1182,16 @@ func (s *Service) buildSummaryAds() []map[string]any {
 	}
 
 	if s.tracker != nil {
+		var validation map[string]sandboxcheck.URLState
+		if checker := s.sandboxChecker(); checker != nil {
+			validation = checker.URLStates()
+		}
 		details := s.tracker.SandboxDetails()
 		for _, sb := range details {
 			files := strings.Join(sb.Paths, ",")
 			name := s.sandboxAdName(sb.Name)
 
-			ads = append(ads, map[string]any{
+			sandboxAd := map[string]any{
 				"Name":                  name,
 				"MyType":                "PelicanSandbox",
 				"UpdateSequenceNumber":  s.getNextSequence(name),
@@ -1197,7 +1210,9 @@ func (s *Service) buildSummaryAds() []map[string]any {
 				"StatsWindowSeconds":    int64(s.statsWindow.Seconds()),
 				"StatsWindowStart":      windowStart.Unix(),
 				"DaemonStart":           daemonStart.Unix(),
-			})
+			}
+			sandboxValidationAttrs(sandboxAd, sb.Paths, validation)
+			ads = append(ads, sandboxAd)
 		}
 	}
 

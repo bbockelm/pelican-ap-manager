@@ -98,6 +98,9 @@ type Config struct {
 	RuleDBAddress string
 	RuleDBTable   string
 
+	// SandboxValidation configures the input checks on idle jobs.
+	SandboxValidation SandboxValidation
+
 	condorCfg *condorconfig.Config // Store for logging initialization
 }
 
@@ -379,6 +382,10 @@ func LoadFrom(condorCfg *condorconfig.Config) (*Config, error) {
 		return nil, err
 	}
 	cfg.StaticRules = rules
+
+	if cfg.SandboxValidation, err = loadSandboxValidation(condorCfg); err != nil {
+		return nil, err
+	}
 
 	// Keep the underlying HTCondor configuration for downstream components (logging, HTTP handler, etc.).
 	cfg.condorCfg = condorCfg

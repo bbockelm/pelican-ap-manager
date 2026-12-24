@@ -1,0 +1,28 @@
+107 1 CreationTimestamp 1784733861
+101 0.0 Job Machine
+105
+103 0.0 NextClusterNum 1
+106
+105
+101 0.2 Owner (empty)
+103 0.2 Owner "alice"
+103 0.2 Enabled 1
+106
+105
+103 0.0 NextClusterNum 8
+101 07.-1 Job Machine
+101 7.-2 ClusterPvt (empty)
+101 7.0 Job Machine
+103 7.0 ProcId 0
+103 7.0 JobStatus 1
+101 7.1 Job Machine
+103 7.1 ProcId 1
+103 7.1 JobStatus 1
+103 7.1 TransferInput "osdf:///ns/alice/input-1.dat"
+103 07.-1 ClusterId 7
+103 07.-1 Owner "alice"
+103 07.-1 QDate 1784733800
+103 07.-1 Cmd "/bin/cat"
+103 07.-1 TransferInput "osdf:///ns/alice/input-0.dat"
+103 07.-1 OAuthServicesNeeded "scitokens"
+106

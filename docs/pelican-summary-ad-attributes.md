@@ -116,3 +116,70 @@ Distribution statistics for transfer rates (bytes/sec) of successful attempts in
 - **No Wall-Clock Times**: Wall-clock calculations (earliest start to latest end) span multiple attempts and are not included at the attempt level.
 - **No Control Metrics**: Control loop decisions (error bands, cost bands, limits) apply at the user+site level and are tracked in PelicanLimit ads.
 - **Rate Statistics**: Only computed for successful attempts; failures typically have zero or minimal bytes transferred.
+
+# PelicanSandbox: Validation Attributes
+
+`PelicanSandbox` ads (one per input sandbox seen in transfer history) carry these attributes when at least one of the sandbox's objects is an input of an idle job checked in the last validation cycle. See [Input validation](../README.md#input-validation).
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `ValidationState` | String | Most severe state among the sandbox's checked objects: `not-found`, `denied`, `error`, `pending`, `unknown`, `ok` (most to least severe) |
+| `ValidationObjectsChecked` | Integer | Number of the sandbox's objects with a state |
+| `ValidationCheckedAt` | Integer | Unix time the check behind `ValidationState` started |
+| `ValidationError` | String | `<url>: <detail>` for the object behind `ValidationState`; absent when it is `ok`. The detail is a fixed description and status code; remote response bodies are not included |
+
+A sandbox ad covers every job that reads its objects, whoever owns them. In a namespace that requires a token, a result reflects the credential presented as much as the object, so it sets an object's state only when no job's read of the object returned data in the cycle; the detail then ends `no job's credential read it this cycle`. A credential refused for one owner does not mark an object another owner's credential read.
+
+States:
+
+| State | Meaning |
+|-------|---------|
+| `ok` | The origin returned the first byte |
+| `not-found` | Every listed origin returned 404 (for a job: confirmed by two observations after its submission) |
+| `denied` | Every listed origin refused the credential presented, and no job's credential read the object (for a job: refused its only credential, whose issuer or scopes do not cover the object, confirmed by two observations after its submission) |
+| `error` | The last check failed transiently (timeout, 5xx, unreachable, other director error); retried |
+| `pending` | Not yet checked (rate limited), or a not-found or denied observation awaits confirmation |
+| `unknown` | Not decidable: no readable credential, credential expired, origin reads disabled, federation not in `PELICAN_MANAGER_SANDBOX_FEDERATIONS`, no origin accepting direct reads, a non-https origin, an incomplete origin list, the director's own not-found, origins disagreeing, or a refusal that may not concern the credential the plugin presents |
+
+# PelicanSandboxValidation ClassAd Attributes
+
+One ad per schedd summarizing input validation.
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `MyType` | String | Always `"PelicanSandboxValidation"` |
+| `Name` | String | `pelican-sandbox-validation@<schedd>` |
+| `ScheddName` | String | Schedd the daemon manages |
+| `DaemonStartTime` | Integer | Unix time the daemon started |
+| `ValidationMode` | String | `off`, `observing` or `enforcing` |
+| `ValidationEnforceUsers` | String | `PELICAN_MANAGER_SANDBOX_VALIDATION_ENFORCE_USERS`, comma separated: the only owners whose jobs enforcing mode holds. Absent when unset (every owner) |
+| `ValidationProbe` | Boolean | Whether 1-byte object reads are made |
+| `ValidationRequestRate` | Float | Configured outbound requests per second |
+| `ValidationConfirmDelay` | Integer | Configured seconds between the two observations a hold needs |
+| `ValidationLastCycle` | Integer | Unix time of the last validation cycle |
+| `ValidationJobsEvaluated` | Integer | Idle jobs with Pelican inputs in the last cycle |
+| `ValidationJobsReady` | Integer | Of those, jobs whose every Pelican input is `ok` |
+| `ValidationJobsNotReady` | Integer | Jobs with an input that justifies a hold |
+| `ValidationJobsUnknown` | Integer | The rest |
+| `ValidationWouldHoldNotFound` | Integer | Last cycle: jobs justifying a hold for a missing object (held or not, per mode and hold limit) |
+| `ValidationWouldHoldDenied` | Integer | Last cycle: jobs justifying a hold for a credential that cannot read an object |
+| `ValidationWouldHoldOwners` | Integer | Last cycle: distinct owners of jobs justifying a hold |
+| `ValidationWouldHoldTopOwners` | List of ads | Last cycle: the 10 owners with the most jobs justifying a hold, most first, each `[ Owner = "<owner>"; Jobs = <n>; NotFound = <n>; Denied = <n> ]` |
+| `ValidationNotEnforcedJobs` | Integer | Last cycle, enforcing mode: jobs justifying a hold that were not held because `ValidationEnforceUsers` does not list their owner |
+| `ValidationWouldHoldNotFoundTotal` | Integer | Since daemon start: jobs that came to justify a hold for a missing object, each counted once per verdict (reason and input), however many cycles it lasts |
+| `ValidationWouldHoldDeniedTotal` | Integer | Since daemon start: the same, for a credential that cannot read an object |
+| `ValidationNotEnforcedTotal` | Integer | Since daemon start: of those, verdicts not acted on because the owner is not in `ValidationEnforceUsers`, counted once per job and verdict |
+| `ValidationInputsOK` | Integer | Last cycle: job inputs in state `ok` |
+| `ValidationInputsNotFound` | Integer | Last cycle: job inputs in state `not-found` (holdable for that job) |
+| `ValidationInputsDenied` | Integer | Last cycle: job inputs in state `denied` |
+| `ValidationInputsError` | Integer | Last cycle: job inputs in state `error` |
+| `ValidationInputsPending` | Integer | Last cycle: job inputs in state `pending` |
+| `ValidationInputsUnknown` | Integer | Last cycle: job inputs in state `unknown` |
+| `ValidationHeldTotal` | Integer | Jobs held since daemon start |
+| `ValidationHeldNotFoundTotal` | Integer | Of those, jobs held for a missing object |
+| `ValidationHeldDeniedTotal` | Integer | Of those, jobs held for a credential that cannot read an object |
+| `ValidationHoldFailuresTotal` | Integer | Failed hold calls since daemon start |
+| `ValidationDirectorQueriesTotal` | Integer | Director lookups since daemon start |
+| `ValidationProbesTotal` | Integer | 1-byte origin reads since daemon start |
+| `ValidationRateLimitedTotal` | Integer | Checks deferred by the request rate since daemon start |
+| `ValidationTransientErrorsTotal` | Integer | Checks that ended in a transient failure since daemon start |

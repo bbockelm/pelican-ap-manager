@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -32,6 +33,15 @@ type JobInfo struct {
 	GlobalJobID         string
 	JobStatus           int64
 	EnteredCurrentState int64
+	// QDate is the submission time (Unix seconds).
+	QDate int64
+	// OAuthServicesNeeded lists the job's OAuth credentials.
+	OAuthServicesNeeded string
+	// ContainerImage may be a Pelican URL transferred like an input.
+	ContainerImage string
+	// LastHoldReason survives a release; it tells whether pelican-man held
+	// the job before.
+	LastHoldReason string
 }
 
 // Mirror maintains an in-memory snapshot of the schedd job queue.
@@ -62,6 +72,10 @@ var defaultProjection = []string{
 	"GlobalJobId",
 	"JobStatus",
 	"EnteredCurrentStatus",
+	"QDate",
+	"OAuthServicesNeeded",
+	"ContainerImage",
+	"LastHoldReason",
 }
 
 // NewMirror constructs a mirror using the job queue log when available; otherwise it falls back to schedd polling.
@@ -126,11 +140,7 @@ func (m *Mirror) Sync(ctx context.Context) error {
 		if err := m.reader.Poll(ctx); err != nil {
 			return fmt.Errorf("poll job queue log: %w", err)
 		}
-		ads, err := m.reader.Query("true", m.projection)
-		if err != nil {
-			return fmt.Errorf("query job queue log: %w", err)
-		}
-		if len(ads) > 0 {
+		if ads := m.logJobs(); len(ads) > 0 {
 			m.ingest(ads)
 			return nil
 		}
@@ -146,6 +156,80 @@ func (m *Mirror) Sync(ctx context.Context) error {
 	}
 	m.ingest(ads)
 	return nil
+}
+
+// logJobs returns the log's job ads, each projected onto m.projection with
+// its cluster ad's attributes filled in.
+//
+// It does not use Reader.Query: golang-htcondor's classadlog evaluates a
+// constraint as an attribute name, so any constraint other than "" matches no
+// ad, and Query has no notion of the cluster ad a proc ad chains to. In a
+// job_queue.log the cluster ad ("0<cluster>.-1") holds the attributes shared by
+// the cluster's procs -- Owner always, and depending on the HTCondor version
+// ClusterId, Cmd, TransferInput, QDate and more -- and the proc ad
+// ("<cluster>.<proc>") only what differs.
+func (m *Mirror) logJobs() []*classad.ClassAd {
+	keys := m.reader.GetAllKeys()
+	clusters := map[int64]*classad.ClassAd{}
+	type procKey struct {
+		key           string
+		cluster, proc int64
+	}
+	var procs []procKey
+	for _, k := range keys {
+		cluster, proc, ok := parseLogKey(k)
+		switch {
+		case !ok || cluster <= 0:
+			// The header ad "0.0", user records "0.<n>" and anything else.
+		case proc == -1:
+			if ad := m.reader.GetClassAd(k); ad != nil {
+				clusters[cluster] = ad
+			}
+		case proc >= 0:
+			procs = append(procs, procKey{key: k, cluster: cluster, proc: proc})
+		}
+	}
+	ads := make([]*classad.ClassAd, 0, len(procs))
+	for _, p := range procs {
+		procAd := m.reader.GetClassAd(p.key)
+		if procAd == nil {
+			continue
+		}
+		clusterAd := clusters[p.cluster]
+		ad := classad.New()
+		for _, attr := range m.projection {
+			if expr, ok := procAd.Lookup(attr); ok {
+				ad.InsertExpr(attr, expr)
+			} else if clusterAd != nil {
+				if expr, ok := clusterAd.Lookup(attr); ok {
+					ad.InsertExpr(attr, expr)
+				}
+			}
+		}
+		// The key is authoritative for the job's id.
+		ad.InsertAttr("ClusterId", p.cluster)
+		ad.InsertAttr("ProcId", p.proc)
+		ads = append(ads, ad)
+	}
+	return ads
+}
+
+// parseLogKey splits a job_queue.log key "<cluster>.<proc>". Cluster ads are
+// written with a leading zero ("01.-1"); private cluster ads have proc -2.
+func parseLogKey(k string) (cluster, proc int64, ok bool) {
+	c, p, found := strings.Cut(k, ".")
+	if !found {
+		return 0, 0, false
+	}
+	cluster, err := strconv.ParseInt(c, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	proc, err = strconv.ParseInt(p, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return cluster, proc, true
 }
 
 // Snapshot returns a copy of the current job map.
@@ -203,6 +287,10 @@ func jobInfoFromAd(ad *classad.ClassAd) (Key, JobInfo, bool) {
 	globalJobID, _ := ad.EvaluateAttrString("GlobalJobId")
 	jobStatus, _ := ad.EvaluateAttrInt("JobStatus")
 	enteredCurrent, _ := ad.EvaluateAttrInt("EnteredCurrentStatus")
+	qdate, _ := ad.EvaluateAttrInt("QDate")
+	oauthServices, _ := ad.EvaluateAttrString("OAuthServicesNeeded")
+	containerImage, _ := ad.EvaluateAttrString("ContainerImage")
+	lastHoldReason, _ := ad.EvaluateAttrString("LastHoldReason")
 
 	info := JobInfo{
 		Owner:               owner,
@@ -215,6 +303,10 @@ func jobInfoFromAd(ad *classad.ClassAd) (Key, JobInfo, bool) {
 		GlobalJobID:         globalJobID,
 		JobStatus:           jobStatus,
 		EnteredCurrentState: enteredCurrent,
+		QDate:               qdate,
+		OAuthServicesNeeded: oauthServices,
+		ContainerImage:      containerImage,
+		LastHoldReason:      lastHoldReason,
 	}
 
 	return Key{ClusterID: cluster, ProcID: proc}, info, true
