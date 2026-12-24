@@ -169,7 +169,7 @@ Upload the output sandbox for a job as a gzipped tarball. The tarball is extract
 - **Sandbox validation**: job and input counts, recent holds, and sandboxes with a validation state (from the `PelicanSandboxValidation` and `PelicanSandbox` ads).
 - **Shadow hook**: answers by status, inputs, checksum outcomes and latency (from the `PelicanShadowHook` ad).
 
-The attributes are listed in [pelican-summary-ad-attributes.md](pelican-summary-ad-attributes.md) and [pelican-limit-ad-attributes.md](pelican-limit-ad-attributes.md). `pelican-web` queries `COLLECTOR_HOST` (or `PELICAN_MANAGER_COLLECTOR_HOST`) on each request.
+The attributes are listed in [pelican-summary-ad-attributes.md](pelican-summary-ad-attributes.md) and [pelican-limit-ad-attributes.md](pelican-limit-ad-attributes.md). `pelican-web` queries `COLLECTOR_HOST` (or `PELICAN_MANAGER_COLLECTOR_HOST`) for only the attributes the page shows, at most once every 10 seconds; page loads in that time share the result.
 
 Access:
 
@@ -183,6 +183,7 @@ Access:
   - `condor@child`, `condor@parent` and `condor@family` are the daemons' own session identities and never match.
   - A Unix socket peer is matched by uid, so an account in SSSD or LDAP matches its name in the list. A `%group` entry needs the peer's account name, which a release build (no cgo) reads only from `/etc/passwd`. A peer whose account is only in SSSD or LDAP is therefore not matched by `%group`. List it by name instead.
 - An unauthenticated caller gets 401; an authenticated caller not in the list gets 403.
+- The page's script and stylesheet under `/status/static/` hold no data and are served to anyone.
 
 ## Database
 

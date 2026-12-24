@@ -19,6 +19,49 @@ const (
 	typeHook       = "PelicanShadowHook"
 )
 
+// adProjection is every attribute the page reads from the PelicanManager,
+// PelicanLimit, PelicanSandboxValidation and PelicanShadowHook ads.
+var adProjection = []string{
+	"MyType",
+	// PelicanManager
+	"PelicanManagerVersion", "DaemonStartTime", "LastAdvertiseTime", "AdvertiseInterval",
+	"RateLimitMode", "SandboxValidationMode", "ShadowHookMode",
+	// PelicanLimit
+	"Origin", "RuleName", "RuleExpression", "RuleSources", "User", "Site", "RuleExpiresAt",
+	"StaticLimitExpression", "StaticRateLimit", "StaticRateWindow", "StaticLimitActive",
+	"StaticLimitLeaseGranted", "StaticLimitHitCount", "StaticLimitJobsAllowed", "StaticLimitJobsSkipped",
+	"StaticLimitLastHit", "StaticLimitError", "StaticLimitWarning", "StaticLimitLeaseWarning",
+	"SiteAttributeWarning",
+	"ControlRateLimit", "ControlRateWindow", "ControlLimitActive", "ControlLimitHitCount",
+	"ControlLimitJobsAllowed", "ControlLimitJobsSkipped", "ControlLimitLastHit",
+	// PelicanSandboxValidation
+	"ValidationMode", "ValidationLastCycle", "ValidationRequestRate",
+	"ValidationJobsEvaluated", "ValidationJobsReady", "ValidationJobsNotReady", "ValidationJobsUnknown",
+	"ValidationWouldHoldNotFound", "ValidationWouldHoldDenied",
+	"ValidationInputsOK", "ValidationInputsNotFound", "ValidationInputsDenied", "ValidationInputsError",
+	"ValidationInputsPending", "ValidationInputsUnknown",
+	"ValidationHeldTotal", "ValidationHoldFailuresTotal", "ValidationDirectorQueriesTotal",
+	"ValidationProbesTotal", "ValidationRateLimitedTotal", "ValidationTransientErrorsTotal",
+	"ValidationRecentHolds",
+	// PelicanShadowHook
+	"HookLastAnswerTime", "HookRequestRate", "HookTimeBudget", "HookLatencySamples",
+	"HookLatencyP50Seconds", "HookLatencyP90Seconds", "HookLatencyMaxSeconds",
+	"HookAnswersOKTotal", "HookAnswersPartialTotal", "HookAnswersFailedTotal", "HookAnswersDeniedTotal",
+	"HookAnswersUnknownJobTotal", "HookAnswersErrorTotal",
+	"HookRequestsTotal", "HookInputsTotal", "HookChecksumsReportedTotal", "HookChecksumsObtainedTotal",
+	"HookChecksumLookupsFailedTotal", "HookCacheMismatchesTotal", "HookCachesChosenTotal",
+	"HookPinsCapturedTotal", "HookPrestagesStartedTotal", "HookPrestagesDoneTotal",
+	"HookPrestagesSkippedTotal", "HookBudgetExpiredTotal", "HookOutboundRequestsTotal",
+	"HookRateLimitedTotal", "HookHintNotHonoredTotal",
+}
+
+// sandboxProjection is what the page reads from PelicanSandbox ads, which
+// also carry each sandbox's file list.
+var sandboxProjection = []string{
+	"MyType", "Name", "SandboxName",
+	"ValidationState", "ValidationObjectsChecked", "ValidationCheckedAt", "ValidationError",
+}
+
 // page is everything the template renders.
 type page struct {
 	Schedd      string

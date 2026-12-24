@@ -14,9 +14,6 @@ type CollectorSource struct {
 
 // Ads implements AdSource.
 func (c CollectorSource) Ads(ctx context.Context, constraint string, projection []string) ([]*classad.ClassAd, error) {
-	if len(projection) == 0 {
-		projection = []string{"*"}
-	}
 	ads, _, err := c.Collector.QueryAdsWithOptions(ctx, htcondor.AnyAdType, constraint, &htcondor.QueryOptions{
 		Limit:      -1,
 		Projection: projection,

@@ -22,23 +22,49 @@ type fakeSource struct {
 	ads         []*classad.ClassAd
 	err         error
 	constraints []string
+	projections [][]string
+	contexts    []context.Context
+	// project drops the attributes a query did not ask for, as a
+	// collector does.
+	project bool
+	// delay holds each query this long, so concurrent loads overlap.
+	delay time.Duration
 }
 
-func (f *fakeSource) Ads(_ context.Context, constraint string, _ []string) ([]*classad.ClassAd, error) {
+func (f *fakeSource) Ads(ctx context.Context, constraint string, projection []string) ([]*classad.ClassAd, error) {
+	time.Sleep(f.delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.constraints = append(f.constraints, constraint)
+	f.projections = append(f.projections, projection)
+	f.contexts = append(f.contexts, ctx)
 	if f.err != nil {
 		return nil, f.err
 	}
 	var out []*classad.ClassAd
 	for _, ad := range f.ads {
 		t, _ := classad.GetAs[string](ad, "MyType")
-		if strings.Contains(constraint, `MyType =?= "`+t+`"`) {
-			out = append(out, ad)
+		if !strings.Contains(constraint, `MyType =?= "`+t+`"`) {
+			continue
 		}
+		if f.project {
+			projected := classad.New()
+			for _, attr := range projection {
+				if expr, ok := ad.Lookup(attr); ok {
+					projected.InsertExpr(attr, expr)
+				}
+			}
+			ad = projected
+		}
+		out = append(out, ad)
 	}
 	return out, nil
+}
+
+func (f *fakeSource) queries() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.constraints)
 }
 
 func mustAd(t *testing.T, attrs map[string]any) *classad.ClassAd {
@@ -308,14 +334,12 @@ func TestAuthorization(t *testing.T) {
 				return SuperUserList{Entries: []string{"root", "admin"}, UIDDomain: "example.org", CondorUID: -1}
 			}
 			h := New(cfg)
-			for _, path := range []string{Path, Path + "/static/status.js"} {
-				resp, body := get(t, h, path)
-				if resp.StatusCode != tc.want {
-					t.Errorf("%s: status %d, want %d", path, resp.StatusCode, tc.want)
-				}
-				if tc.want != http.StatusOK && (strings.Contains(body, "ligo") || strings.Contains(body, "function")) {
-					t.Errorf("%s: a refused request got content", path)
-				}
+			resp, body := get(t, h, Path)
+			if resp.StatusCode != tc.want {
+				t.Errorf("status %d, want %d", resp.StatusCode, tc.want)
+			}
+			if tc.want != http.StatusOK && strings.Contains(body, "ligo") {
+				t.Error("a refused request got content")
 			}
 			if tc.want != http.StatusOK && len(src.constraints) != 0 {
 				t.Error("a refused request queried the collector")

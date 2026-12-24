@@ -12,9 +12,11 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"golang.org/x/sync/singleflight"
 )
 
 // Path is where the page is served; its static files are under Path + "/static/".
@@ -28,6 +30,9 @@ const contentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 
 // queryTimeout bounds the collector queries behind one page.
 const queryTimeout = 20 * time.Second
 
+// cacheTTL is how long one reading of the collector serves page loads.
+const cacheTTL = 10 * time.Second
+
 //go:embed templates/status.html
 var templateFS embed.FS
 
@@ -35,7 +40,7 @@ var templateFS embed.FS
 var staticFS embed.FS
 
 // AdSource returns collector ads matching constraint, with the given
-// attributes (nil means all).
+// attributes.
 type AdSource interface {
 	Ads(ctx context.Context, constraint string, projection []string) ([]*classad.ClassAd, error)
 }
@@ -68,6 +73,10 @@ type Handler struct {
 	cfg    Config
 	tmpl   *template.Template
 	static http.Handler
+
+	flight singleflight.Group
+	mu     sync.Mutex
+	cached *collectorAds
 }
 
 // New builds the Handler.
@@ -96,17 +105,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// The static files are the page's own script and stylesheet, the same
+	// for everyone and holding no data, so they are served without asking
+	// who the caller is.
+	if strings.HasPrefix(r.URL.Path, Path+"/static/") {
+		h.static.ServeHTTP(w, r)
+		return
+	}
 	if !h.authorize(w, r) {
 		return
 	}
-	switch {
-	case r.URL.Path == Path:
-		h.servePage(w, r)
-	case strings.HasPrefix(r.URL.Path, Path+"/static/"):
-		h.static.ServeHTTP(w, r)
-	default:
+	if r.URL.Path != Path {
 		http.NotFound(w, r)
+		return
 	}
+	h.servePage(w, r)
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {
@@ -147,38 +160,72 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// sandboxProjection is what the page reads from PelicanSandbox ads, which
-// also carry each sandbox's file list.
-var sandboxProjection = []string{
-	"MyType", "Name", "ScheddName", "SandboxName",
-	"ValidationState", "ValidationObjectsChecked", "ValidationCheckedAt", "ValidationError",
+// collectorAds is one reading of the collector, shared by the page loads
+// within cacheTTL of it.
+type collectorAds struct {
+	ads, sandboxes []*classad.ClassAd
+	err            error
+	at             time.Time
 }
 
-func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), queryTimeout)
+// cachedAds returns the collector's ads, read at most once per cacheTTL;
+// concurrent loads that find no fresh reading share one query.
+func (h *Handler) cachedAds(ctx context.Context) collectorAds {
+	h.mu.Lock()
+	cached := h.cached
+	h.mu.Unlock()
+	if cached != nil {
+		if age := h.cfg.Now().Sub(cached.at); age >= 0 && age < cacheTTL {
+			return *cached
+		}
+	}
+	ch := h.flight.DoChan("ads", func() (any, error) {
+		got := h.queryAds()
+		got.at = h.cfg.Now()
+		h.mu.Lock()
+		h.cached = &got
+		h.mu.Unlock()
+		return got, nil
+	})
+	select {
+	case res := <-ch:
+		return res.Val.(collectorAds)
+	case <-ctx.Done():
+		return collectorAds{err: ctx.Err()}
+	}
+}
+
+// queryAds reads the page's ads from the collector. The query outlives a
+// caller that goes away, since other loads may be waiting on it.
+func (h *Handler) queryAds() collectorAds {
+	if h.cfg.Source == nil {
+		return collectorAds{err: fmt.Errorf("no collector configured")}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 	defer cancel()
 
 	scheddMatch := "ScheddName =?= " + classAdString(h.cfg.ScheddName)
-	var ads, sandboxes []*classad.ClassAd
-	var queryErr error
-	if h.cfg.Source == nil {
-		queryErr = fmt.Errorf("no collector configured")
-	} else {
-		types := []string{typeManager, typeLimit, typeValidation, typeHook}
-		for i, t := range types {
-			types[i] = "MyType =?= " + classAdString(t)
-		}
-		ads, queryErr = h.cfg.Source.Ads(ctx, "("+strings.Join(types, " || ")+") && "+scheddMatch, nil)
-		if queryErr == nil {
-			sandboxes, queryErr = h.cfg.Source.Ads(ctx,
-				"MyType =?= "+classAdString(typeSandbox)+" && ValidationState isnt undefined && "+scheddMatch, sandboxProjection)
-		}
+	types := []string{typeManager, typeLimit, typeValidation, typeHook}
+	for i, t := range types {
+		types[i] = "MyType =?= " + classAdString(t)
 	}
+	var got collectorAds
+	got.ads, got.err = h.cfg.Source.Ads(ctx, "("+strings.Join(types, " || ")+") && "+scheddMatch, adProjection)
+	if got.err == nil {
+		got.sandboxes, got.err = h.cfg.Source.Ads(ctx,
+			"MyType =?= "+classAdString(typeSandbox)+" && ValidationState isnt undefined && "+scheddMatch, sandboxProjection)
+	}
+	if got.err != nil {
+		h.logf("status page: collector query failed: %v", got.err)
+	}
+	return got
+}
 
-	p := buildPage(h.cfg.ScheddName, ads, sandboxes, h.cfg.Now())
-	if queryErr != nil {
-		h.logf("status page: collector query failed: %v", queryErr)
-		p.QueryError = queryErr.Error()
+func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
+	got := h.cachedAds(r.Context())
+	p := buildPage(h.cfg.ScheddName, got.ads, got.sandboxes, h.cfg.Now())
+	if got.err != nil {
+		p.QueryError = got.err.Error()
 	}
 
 	var buf bytes.Buffer
