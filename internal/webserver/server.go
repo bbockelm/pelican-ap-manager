@@ -245,6 +245,7 @@ func (s *Server) Start(ctx context.Context) error {
 		s.logger.Infof(htcondorlogging.DestinationGeneral, "Starting TLS web server on Unix socket %s", s.socketPath)
 	} else if s.listenAddr != "" {
 		s.logger.Infof(htcondorlogging.DestinationGeneral, "Starting TLS HTTPS server on %s with cert=%s key=%s", s.listenAddr, s.tlsCert, s.tlsKey)
+		s.logger.Warnf(htcondorlogging.DestinationGeneral, "Sandbox registration is refused on %s: a TCP connection carries no caller identity; register on the Unix socket (PELICAN_REGISTRATION_SOCKET)", s.listenAddr)
 
 		tcpListener, err := net.Listen("tcp", s.listenAddr)
 		if err != nil {

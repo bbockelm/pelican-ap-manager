@@ -82,8 +82,22 @@ func run() error {
 
 	// Rebuild the process-wide droppriv singleton after the drop, so the
 	// sandbox handlers -- which read and write files as the job's owner -- see
-	// the post-drop identity as their baseline.
+	// the post-drop identity as their baseline. Started as root, the daemon
+	// dropped only its effective uid and can switch to a job's account; built
+	// from configuration alone the manager would be disabled unless
+	// DROP_PRIVILEGES is set, and every sandbox would be read and written as
+	// the condor account.
+	if os.Getuid() == 0 && os.Geteuid() != 0 {
+		if err := os.Setenv("_CONDOR_DROP_PRIVILEGES", "true"); err != nil {
+			return fmt.Errorf("enabling account switching: %w", err)
+		}
+	}
 	droppriv.ReloadDefaultManager()
+	if droppriv.DefaultManager().Enabled() {
+		log.Infof(htcondorlogging.DestinationGeneral, "Sandbox files are read and written as each job's account")
+	} else {
+		log.Infof(htcondorlogging.DestinationGeneral, "Sandbox files are read and written as uid %d; only that account's jobs can register", os.Geteuid())
+	}
 
 	webCfg, err := webserver.LoadConfig(d.Config())
 	if err != nil {

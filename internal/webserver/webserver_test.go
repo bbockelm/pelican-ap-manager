@@ -99,11 +99,12 @@ func TestRegisterJob(t *testing.T) {
 
 	logger := createTestLogger(t)
 	handlers := NewHandlers(db, logger, "", "localhost:8080")
+	asPeer(handlers, os.Geteuid())
 
 	req := RegisterRequest{
 		ClusterId: 123,
 		ProcId:    0,
-		Owner:     "testuser",
+		Owner:     getTestUsername(t),
 	}
 	body, _ := json.Marshal(req)
 
@@ -147,7 +148,7 @@ func TestGetSandbox(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 
-	token, _, err := db.RegisterJob("456", `[ ClusterId = 456 ]`, "testuser", 1000, 1000)
+	token, _, err := db.RegisterJob("456", fmt.Sprintf(`[ ClusterId = 456; Owner = %q ]`, getTestUsername(t)), getTestUsername(t), os.Geteuid(), os.Getegid())
 	if err != nil {
 		t.Fatalf("Failed to register job: %v", err)
 	}
@@ -204,7 +205,7 @@ func TestPutSandbox(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	tmpDir := t.TempDir()
-	token, _, err := db.RegisterJob("789", fmt.Sprintf(`[ ClusterId = 789; Iwd = "%s" ]`, tmpDir), "testuser", 1000, 1000)
+	token, _, err := db.RegisterJob("789", fmt.Sprintf(`[ ClusterId = 789; Iwd = "%s"; Owner = %q ]`, tmpDir, getTestUsername(t)), getTestUsername(t), os.Geteuid(), os.Getegid())
 	if err != nil {
 		t.Fatalf("Failed to register job: %v", err)
 	}
@@ -302,8 +303,8 @@ func TestGetSandboxValidToken(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	// Create a job ClassAd with the In attribute
-	jobAdJSON := fmt.Sprintf(`[ ClusterId = 100; ProcId = 0; Iwd = "%s"; Owner = "testuser"; In = "" ]`, tmpDir)
-	token, _, err := db.RegisterJob("100.0", jobAdJSON, "testuser", 1000, 1000)
+	jobAdJSON := fmt.Sprintf(`[ ClusterId = 100; ProcId = 0; Iwd = "%s"; Owner = %q; In = "" ]`, tmpDir, getTestUsername(t))
+	token, _, err := db.RegisterJob("100.0", jobAdJSON, getTestUsername(t), os.Geteuid(), os.Getegid())
 	if err != nil {
 		t.Fatalf("Failed to register job: %v", err)
 	}
@@ -495,7 +496,7 @@ func TestPutSandboxValidToken(t *testing.T) {
 
 	// Create a proper ClassAd with TransferOutput, output remaps, and output specifications
 	jobAdJSON := fmt.Sprintf(`[ ClusterId = 300; ProcId = 0; Iwd = "%s"; Out = "job.out"; Err = "job.err"; OsUser = "%s"; TransferOutput = "job.out,job.err,result.txt"; TransferOutputRemaps = "renamed_result.txt = result.txt" ]`, tmpDir, username)
-	token, _, err := db.RegisterJob("300.0", jobAdJSON, username, 1000, 1000)
+	token, _, err := db.RegisterJob("300.0", jobAdJSON, username, os.Geteuid(), os.Getegid())
 	if err != nil {
 		t.Fatalf("Failed to register job: %v", err)
 	}
@@ -707,8 +708,8 @@ func TestPutSandboxInvalidGzip(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	tmpDir := t.TempDir()
-	jobAdJSON := fmt.Sprintf(`[ ClusterId = 500; ProcId = 0; Iwd = "%s" ]`, tmpDir)
-	token, _, err := db.RegisterJob("500.0", jobAdJSON, "testuser", 1000, 1000)
+	jobAdJSON := fmt.Sprintf(`[ ClusterId = 500; ProcId = 0; Iwd = "%s"; Owner = %q ]`, tmpDir, getTestUsername(t))
+	token, _, err := db.RegisterJob("500.0", jobAdJSON, getTestUsername(t), os.Geteuid(), os.Getegid())
 	if err != nil {
 		t.Fatalf("Failed to register job: %v", err)
 	}
@@ -841,16 +842,20 @@ func TestRegisterJobWithMissingFields(t *testing.T) {
 
 	logger := createTestLogger(t)
 	handlers := NewHandlers(db, logger, "", "localhost:8080")
+	asPeer(handlers, os.Geteuid())
+	me := getTestUsername(t)
 
 	tests := []struct {
 		name string
 		body string
+		want int
 	}{
-		{"Empty JSON", "{}"},
-		{"Missing ClusterId", `{"ProcId": 0, "Owner": "test"}`},
-		{"Missing ProcId", `{"ClusterId": 100, "Owner": "test"}`},
-		{"Invalid JSON", `{invalid json`},
-		{"Empty string", ""},
+		// No OsUser or Owner: there is no account to read and write as.
+		{"Empty JSON", "{}", http.StatusForbidden},
+		{"Missing ClusterId", fmt.Sprintf(`{"ProcId": 0, "Owner": %q}`, me), http.StatusOK},
+		{"Missing ProcId", fmt.Sprintf(`{"ClusterId": 100, "Owner": %q}`, me), http.StatusOK},
+		{"Invalid JSON", `{invalid json`, http.StatusBadRequest},
+		{"Empty string", "", http.StatusBadRequest},
 	}
 
 	for _, tt := range tests {
@@ -861,9 +866,8 @@ func TestRegisterJobWithMissingFields(t *testing.T) {
 			handlers.HandleRegister(w, req)
 
 			resp := w.Result()
-			// Should either be bad request or succeed with zero values
-			if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusOK {
-				t.Errorf("Expected status 400 or 200, got %d", resp.StatusCode)
+			if resp.StatusCode != tt.want {
+				t.Errorf("Expected status %d, got %d", tt.want, resp.StatusCode)
 			}
 		})
 	}
@@ -896,11 +900,12 @@ func TestRegisterJobURLFormation(t *testing.T) {
 
 			logger := createTestLogger(t)
 			handlers := NewHandlers(db, logger, tt.socketPath, tt.listenAddress)
+			asPeer(handlers, os.Geteuid())
 
 			req := RegisterRequest{
 				ClusterId: 123,
 				ProcId:    0,
-				Owner:     "testuser",
+				Owner:     getTestUsername(t),
 			}
 			body, _ := json.Marshal(req)
 
@@ -993,6 +998,7 @@ func TestSandboxEndToEnd(t *testing.T) {
 		t.Fatalf("Failed to create server: %v", err)
 	}
 	defer func() { _ = srv.db.Close() }()
+	asPeer(srv.handlers, os.Geteuid())
 
 	// Step 1: Create test environment with input files
 	tmpDir := t.TempDir()
@@ -1171,8 +1177,8 @@ func TestSandboxConcurrentAccess(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	for i := range jobs {
-		jobAdJSON := fmt.Sprintf(`[ ClusterId = %d; ProcId = 0; Iwd = "%s" ]`, 700+i, tmpDir)
-		token, _, err := db.RegisterJob(jobs[i].jobID, jobAdJSON, "testuser", 1000, 1000)
+		jobAdJSON := fmt.Sprintf(`[ ClusterId = %d; ProcId = 0; Iwd = "%s"; Owner = %q ]`, 700+i, tmpDir, getTestUsername(t))
+		token, _, err := db.RegisterJob(jobs[i].jobID, jobAdJSON, getTestUsername(t), os.Geteuid(), os.Getegid())
 		if err != nil {
 			t.Fatalf("Failed to register job %s: %v", jobs[i].jobID, err)
 		}
@@ -1294,6 +1300,7 @@ func TestCrossUserSandboxAccess(t *testing.T) {
 
 	logger := createTestLogger(t)
 	handlers := NewHandlers(db, logger, "", "localhost:8080")
+	withAccounts(handlers, map[string]int{"userA": 1000, "userB": 2000})
 
 	tmpDirA := t.TempDir()
 	tmpDirB := t.TempDir()
