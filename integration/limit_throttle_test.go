@@ -67,8 +67,9 @@ func TestStaticLimitThrottlesStarts(t *testing.T) {
 		monitoring bool
 	}{
 		{
-			name:       "site",
-			rule:       fmt.Sprintf("site=%s rate=%d window=%s", throttleSiteValue, throttleRate, throttleWindow),
+			name: "site",
+			// Lower case: the site comparison is case-insensitive.
+			rule:       fmt.Sprintf("site=%s rate=%d window=%s", strings.ToLower(throttleSiteValue), throttleRate, throttleWindow),
 			limitName:  "pelican_static_throttled",
 			monitoring: true,
 		},
@@ -585,7 +586,7 @@ func assertLimitMonitoring(t *testing.T, pool *throttlePool, throttled *htcondor
 	if !strings.Contains(rules, "nowhere: "+nowhereWarning) {
 		t.Errorf("-rules does not report %q for nowhere", nowhereWarning)
 	}
-	if !strings.Contains(rules, `TARGET.GLIDEIN_ResourceName =?= "SITE_A"`) {
+	if !strings.Contains(rules, `(TARGET.GLIDEIN_ResourceName == "site_a") =?= true`) {
 		t.Errorf("-rules does not show the site clause on the machine attribute")
 	}
 }

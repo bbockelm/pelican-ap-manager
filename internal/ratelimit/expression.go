@@ -1,26 +1,43 @@
 package ratelimit
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
 )
 
-// machineAttrCopy matches the job-ad name the schedd gives a machine attribute
-// it copies into the job (SYSTEM_JOB_MACHINE_ATTRS): MachineAttr<X>0 for the
-// most recent match.
-var machineAttrCopy = regexp.MustCompile(`(?i)^MachineAttr(.+)0$`)
+// machineAttrCopies match the job-ad names under which the schedd and
+// negotiator copy a machine attribute <X> into the job:
+// MachineAttr<X><N> (SYSTEM_JOB_MACHINE_ATTRS, N the match index, 0 the most
+// recent), MATCH_EXP_JOB_<X> and MATCH_<X> ($$() substitution).
+var machineAttrCopies = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)^MachineAttr(.+)[0-9]$`),
+	regexp.MustCompile(`(?i)^MATCH_EXP_JOB_(.+)$`),
+	regexp.MustCompile(`(?i)^MATCH_(.+)$`),
+}
 
 // MachineSiteAttribute returns the machine-ad attribute a site= selector is
-// evaluated against, given PELICAN_MANAGER_SITE_ATTRIBUTE. A configured
-// MachineAttr<X>0 is the job-ad copy of machine attribute <X>, so it maps to
+// evaluated against, given PELICAN_MANAGER_SITE_ATTRIBUTE. A job-ad copy of
+// machine attribute <X> (MachineAttr<X>0, MATCH_EXP_JOB_<X>, MATCH_<X>) maps to
 // <X>; any other name is used as-is.
 func MachineSiteAttribute(configured string) string {
 	configured = strings.TrimSpace(configured)
-	if m := machineAttrCopy.FindStringSubmatch(configured); m != nil {
-		return m[1]
+	for _, re := range machineAttrCopies {
+		if m := re.FindStringSubmatch(configured); m != nil {
+			return m[1]
+		}
 	}
 	return configured
+}
+
+// SiteClause is the ClassAd clause matching machines whose attr equals site.
+// The comparison is case-insensitive (== on strings), like the job-side
+// value; =?= true makes an undefined or non-string attribute a non-match
+// rather than undefined.
+func SiteClause(attr, site string) string {
+	return fmt.Sprintf("((TARGET.%s == %q) =?= true)", attr, site)
 }
 
 // ClassAdExpression renders the rule's selector as the ClassAd expression the
@@ -47,7 +64,7 @@ func (r Rule) ClassAdExpression(siteAttribute string) string {
 		clauses = append(clauses, sourcesClause(r.Sources))
 	}
 	if attr := MachineSiteAttribute(siteAttribute); isSelector(r.Site) && attr != "" {
-		clauses = append(clauses, fmt.Sprintf("TARGET.%s =?= %q", attr, r.Site))
+		clauses = append(clauses, SiteClause(attr, r.Site))
 	}
 
 	if len(clauses) == 0 {
@@ -66,15 +83,20 @@ func isSelector(v string) bool {
 // LimitName renders the schedd startup-limit display name for a rule. The
 // origin is part of the name so an operator reading `condor_q`-adjacent limit
 // listings can tell hand-written policy from control-loop output.
+//
+// The name is how a restarted daemon recognizes its limits, so distinct rule
+// names must give distinct limit names: see Label.
 func (r Rule) LimitName() string {
-	return "pelican_" + string(r.Origin) + "_" + sanitizeLabel(r.Name)
+	return "pelican_" + string(r.Origin) + "_" + Label(r.Name, maxLabel)
 }
 
-// sanitizeLabel reduces a name to characters safe in a limit label.
-func sanitizeLabel(s string) string {
-	if len(s) > 40 {
-		s = s[:40]
-	}
+// maxLabel bounds the rule-name part of a limit name.
+const maxLabel = 40
+
+// Label reduces s to characters safe in a limit name, at most max of them
+// before a suffix. When that changes s, a short hash of the original is
+// appended, so two names that reduce to the same label stay distinct.
+func Label(s string, max int) string {
 	var b strings.Builder
 	for _, r := range s {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
@@ -83,5 +105,18 @@ func sanitizeLabel(s string) string {
 			b.WriteRune('_')
 		}
 	}
-	return b.String()
+	label := b.String()
+	if label == s && len(label) <= max {
+		return label
+	}
+	if len(label) > max {
+		label = label[:max]
+	}
+	return label + "_" + ShortHash(s)
+}
+
+// ShortHash is a stable 8-hex-digit digest of s.
+func ShortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
 }

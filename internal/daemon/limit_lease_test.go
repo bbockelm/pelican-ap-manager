@@ -56,8 +56,10 @@ func (f *fakeSchedd) CreateStartupLimit(_ context.Context, req *htcondor.Startup
 	if f.maxExpiration > 0 && lease > f.maxExpiration {
 		lease = f.maxExpiration
 	}
+	// The schedd stores JOB.x as MY.x and unparses in its own spelling.
+	stored := strings.ReplaceAll(strings.ReplaceAll(req.Expression, "JOB.", "MY."), ", ", ",")
 	f.installed[uuid] = &htcondor.StartupLimit{
-		UUID: uuid, Tag: req.Tag, Name: req.Name, Expression: req.Expression,
+		UUID: uuid, Tag: req.Tag, Name: req.Name, Expression: stored,
 		RateCount: req.RateCount, RateWindow: req.RateWindow,
 		Expiration: int(lease.Seconds()),
 		ExpiresAt:  time.Now().Add(lease).Unix(),
@@ -500,6 +502,9 @@ func TestAdoptedLimitIsRenewedBeforeItsScheddExpiry(t *testing.T) {
 	m := newTestLimitManager(t, f)
 	if err := m.adopt(context.Background()); err != nil {
 		t.Fatalf("adopt: %v", err)
+	}
+	if err := m.reconcile(context.Background(), []ratelimit.Rule{testRule(5)}); err != nil {
+		t.Fatalf("reconcile: %v", err)
 	}
 	m.renewAll(context.Background())
 	if len(f.pushes) != 0 {

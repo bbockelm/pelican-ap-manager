@@ -137,7 +137,10 @@ func TestMachineSiteAttribute(t *testing.T) {
 		" MachineAttrGLIDEIN_Site0 ":       "GLIDEIN_Site",
 		"MachineAttrX10":                   "X1",
 		"GLIDEIN_ResourceName":             "GLIDEIN_ResourceName",
-		"MachineAttrGLIDEIN_Site1":         "MachineAttrGLIDEIN_Site1",
+		"MachineAttrGLIDEIN_Site1":         "GLIDEIN_Site",
+		"MATCH_EXP_JOB_GLIDEIN_Site":       "GLIDEIN_Site",
+		"MATCH_GLIDEIN_Site":               "GLIDEIN_Site",
+		"match_exp_job_GLIDEIN_Site":       "GLIDEIN_Site",
 		"MachineAttr0":                     "MachineAttr0",
 		"":                                 "",
 	}
@@ -145,5 +148,35 @@ func TestMachineSiteAttribute(t *testing.T) {
 		if got := MachineSiteAttribute(in); got != want {
 			t.Errorf("MachineSiteAttribute(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// TestSourcesFollowHTCondorURLHandling: HTCondor sends name+osdf://,
+// name.osdf:// and name-osdf:// inputs to the osdf plugin; '?' and '#' end a
+// path component; repeated slashes and /./ are the same path.
+func TestSourcesFollowHTCondorURLHandling(t *testing.T) {
+	source := []string{"osdf:///ospool/ligo"}
+	cases := map[string]bool{
+		"name-osdf:///ospool/ligo/x":                true,
+		"a.b+osdf:///ospool/ligo/x":                 true,
+		"osdf:///ospool/ligo#frag":                  true,
+		"osdf:///ospool/./ligo/x":                   true,
+		"osdf:////ospool/ligo/x":                    true,
+		"xosdf:///ospool/ligo/x":                    false,
+		"pelican://osg-htc.org:8443/ospool/ligo/x":  false,
+		"osdf:///ospool/ligo2?x":                    false,
+		"https://origin.example.org//data/ligo/x.t": false,
+	}
+	for input, want := range cases {
+		if got := evalSources(t, source, input); got != want {
+			t.Errorf("%q: match = %v, want %v", input, got, want)
+		}
+	}
+	// A credential-prefixed source is the same source.
+	if !evalSources(t, []string{"token+osdf:///ospool/ligo"}, "osdf:///ospool/ligo/x") {
+		t.Error("source token+osdf:// does not match an osdf:// input")
+	}
+	if !evalSources(t, []string{"https://origin.example.org/data"}, "https://origin.example.org//data/x") {
+		t.Error("doubled slash after the host does not match")
 	}
 }

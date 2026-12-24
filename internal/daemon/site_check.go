@@ -50,7 +50,8 @@ func CheckSiteRules(ctx context.Context, probe condor.StartdProber, siteAttribut
 
 	var missing []string
 	for site := range bySite {
-		found, err := probe.AnyStartdAd(ctx, fmt.Sprintf("%s =?= %q", attr, site))
+		// == is case-insensitive on strings, as the limit's own test is.
+		found, err := probe.AnyStartdAd(ctx, fmt.Sprintf("%s == %q", attr, site))
 		if err != nil {
 			return nil, err
 		}
@@ -78,22 +79,34 @@ func CheckSiteRules(ctx context.Context, probe condor.StartdProber, siteAttribut
 	return warnings, nil
 }
 
+// siteSignature is what a rule's site check depends on; empty for a rule
+// without a site selector.
+func siteSignature(siteAttribute string, r ratelimit.Rule) string {
+	if r.Expression != "" || r.Site == "" || r.Site == ratelimit.Wildcard {
+		return ""
+	}
+	return ratelimit.MachineSiteAttribute(siteAttribute) + "=" + r.Site
+}
+
 // siteRuleKey identifies the site-scoped part of a rule set, so a change to it
 // triggers a check without waiting out siteCheckInterval.
-func siteRuleKey(rules []ratelimit.Rule) string {
+func siteRuleKey(siteAttribute string, rules []ratelimit.Rule) string {
 	parts := make([]string, 0, len(rules))
 	for _, r := range rules {
-		if r.Expression == "" && r.Site != "" && r.Site != ratelimit.Wildcard {
-			parts = append(parts, r.Name+"="+r.Site)
+		if sig := siteSignature(siteAttribute, r); sig != "" {
+			parts = append(parts, r.Name+":"+sig)
 		}
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ",")
 }
 
-// checkSiteRules refreshes s.siteWarnings for the static rules installed in the
-// schedd, at most every siteCheckInterval. A collector that cannot be queried
-// leaves the previous result in place; it never affects installation.
+// checkSiteRules refreshes, at most every siteCheckInterval, s.siteWarnings
+// for the static rules installed in the schedd and s.siteAttrWarning for the
+// site attribute itself, which dynamic rules use. A collector that cannot be
+// queried leaves earlier results for unchanged rules in place; a rule whose
+// site changed since its last check has no warning until it is checked. The
+// check never affects installation.
 func (s *Service) checkSiteRules() {
 	if s.limitMgr == nil {
 		return
@@ -109,11 +122,22 @@ func (s *Service) checkSiteRules() {
 			rules = append(rules, lim.rule)
 		}
 	}
-	key := siteRuleKey(rules)
-	if key == "" {
-		s.siteWarnings, s.siteCheckKey = nil, ""
-		return
+
+	// Drop results for rules whose site changed or that are gone.
+	current := make(map[string]string, len(rules))
+	for _, r := range rules {
+		if sig := siteSignature(s.siteAttribute, r); sig != "" {
+			current[r.Name] = sig
+		}
 	}
+	for name, sig := range s.siteChecked {
+		if current[name] != sig {
+			delete(s.siteChecked, name)
+			delete(s.siteWarnings, name)
+		}
+	}
+
+	key := siteRuleKey(s.siteAttribute, rules)
 	if key == s.siteCheckKey && time.Since(s.siteCheckedAt) < siteCheckInterval {
 		return
 	}
@@ -125,7 +149,17 @@ func (s *Service) checkSiteRules() {
 		s.Printf("site rule check: collector query failed (will retry): %v", err)
 		return
 	}
+	attrWarning, err := checkSiteAttribute(ctx, probe, s.siteAttribute)
+	if err != nil {
+		s.Printf("site attribute check: collector query failed (will retry): %v", err)
+		return
+	}
 	s.siteWarnings, s.siteCheckKey, s.siteCheckedAt = warnings, key, time.Now()
+	s.siteChecked = current
+	if attrWarning != "" && attrWarning != s.siteAttrWarning {
+		s.logger.Errorf(htcondorlogging.DestinationGeneral, "dynamic rules: %s", attrWarning)
+	}
+	s.siteAttrWarning = attrWarning
 
 	names := make([]string, 0, len(warnings))
 	for name := range warnings {
@@ -136,4 +170,18 @@ func (s *Service) checkSiteRules() {
 		s.logger.Errorf(htcondorlogging.DestinationGeneral,
 			"static rule %s: %s", name, warnings[name])
 	}
+}
+
+// checkSiteAttribute returns a warning when no machine ad defines the machine
+// attribute derived from siteAttribute, which every site-scoped limit tests.
+func checkSiteAttribute(ctx context.Context, probe condor.StartdProber, siteAttribute string) (string, error) {
+	attr := ratelimit.MachineSiteAttribute(siteAttribute)
+	if attr == "" {
+		return "", nil
+	}
+	defined, err := probe.AnyStartdAd(ctx, fmt.Sprintf("%s =!= undefined", attr))
+	if err != nil || defined {
+		return "", err
+	}
+	return fmt.Sprintf("no machine ad defines %s", attr), nil
 }

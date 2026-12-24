@@ -13,7 +13,16 @@ import (
 // any of them, or a bare /ns path, matches job inputs in any of them. Other
 // URLs match on scheme, host and path. Scheme and host compare
 // case-insensitively, the path case-sensitively, and a prefix only matches at
-// a path-component boundary (/ospool/ligo does not match /ospool/ligo2).
+// a path-component boundary (/ospool/ligo does not match /ospool/ligo2); '?'
+// and '#' end a component, and repeated slashes and "/./" between components
+// are tolerated.
+//
+// HTCondor picks the transfer plugin from the scheme after the last '+', '-'
+// or '.' (condor_url.cpp getURLType), so a credential-scoped name+osdf://,
+// name.osdf:// or name-osdf:// input is an OSDF input and matches too.
+//
+// URLs that PROTECTED_URL_TRANSFER_MAPFILE moves out of TransferInput (into
+// TransferInputFilesFrom_*) are not seen.
 
 // osdfDiscoveryHost is the OSDF's federation discovery host: osdf:// is
 // shorthand for pelican://osg-htc.org/.
@@ -59,6 +68,12 @@ func parseSource(raw string) (sourcePrefix, error) {
 		return sourcePrefix{}, fmt.Errorf("source %q has an invalid scheme", raw)
 	}
 	scheme = strings.ToLower(scheme)
+	if i := strings.LastIndexAny(scheme, "+-."); i >= 0 {
+		scheme = scheme[i+1:]
+		if scheme == "" {
+			return sourcePrefix{}, fmt.Errorf("source %q has an invalid scheme", raw)
+		}
+	}
 	host, p, _ := strings.Cut(rest, "/")
 
 	switch {
@@ -98,18 +113,48 @@ func validScheme(s string) bool {
 	return true
 }
 
+// Pieces of the generated regular expression. None uses a backslash, which
+// old ClassAd syntax does not treat as an escape.
+const (
+	// reEntryStart starts a TransferInput entry: the start of the list, or
+	// a separator (comma or whitespace, including tab).
+	reEntryStart = "(^|[[:space:],])"
+	// reCredPrefix is an optional credential name before the scheme.
+	reCredPrefix = "([A-Za-z0-9+.-]*[-+.])?"
+	// rePathSep separates path components: one or more slashes, with "/./"
+	// allowed.
+	rePathSep = "/+([.]/+)*"
+	// rePathEnd ends the prefix at a component boundary.
+	rePathEnd = "([/?#[:space:],]|$)"
+	// reOSDFHostPort is the OSDF discovery host with its optional default port.
+	reOSDFHostPort = "(:443)?"
+)
+
 // regexpAlternative is the regular expression matching one TransferInput entry
-// under this prefix, from the scheme on.
+// under this prefix, from the credential prefix or scheme on.
 func (p sourcePrefix) regexpAlternative() string {
 	if p.osdf {
+		pelican := "(?i:pelican)://" + caseless(osdfDiscoveryHost) + reOSDFHostPort
 		if p.path == "" {
-			return "(?i:osdf|stash)://|(?i:pelican)://" + caseless(osdfDiscoveryHost) + "/"
+			return reCredPrefix + "((?i:osdf|stash)://|" + pelican + "/)"
 		}
-		// path starts with "/", which osdf:///ns writes and osdf://ns omits.
-		return "((?i:osdf|stash):///?|(?i:pelican)://" + caseless(osdfDiscoveryHost) + "/)" +
-			escapeRegexp(p.path[1:]) + "([/ ,]|$)"
+		// osdf:///ns writes a slash before the namespace that osdf://ns omits.
+		return reCredPrefix + "((?i:osdf|stash):///*|" + pelican + "/+)" + regexpPath(p.path) + rePathEnd
 	}
-	return caseless(p.scheme) + "://" + caseless(p.host) + escapeRegexp(p.path) + "([/ ,]|$)"
+	if p.path == "" {
+		return reCredPrefix + caseless(p.scheme) + "://" + caseless(p.host) + rePathEnd
+	}
+	return reCredPrefix + caseless(p.scheme) + "://" + caseless(p.host) + "/+" + regexpPath(p.path) + rePathEnd
+}
+
+// regexpPath matches a cleaned path, without its leading slash, component by
+// component.
+func regexpPath(cleaned string) string {
+	comps := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+	for i, c := range comps {
+		comps[i] = escapeRegexp(c)
+	}
+	return strings.Join(comps, rePathSep)
 }
 
 // caseless wraps s, escaped, in a case-insensitive group.
@@ -149,7 +194,7 @@ func sourcesClause(sources []string) string {
 	if len(alts) == 0 {
 		return "false"
 	}
-	pattern := "(^|[ ,])(" + strings.Join(alts, "|") + ")"
+	pattern := reEntryStart + "(" + strings.Join(alts, "|") + ")"
 	// pattern holds no '"' or '\' (parseSource rejects both), so it can be
 	// quoted as-is.
 	return `regexp("` + pattern + `", JOB.TransferInput ?: "")`

@@ -95,6 +95,18 @@ type Service struct {
 	siteCheckKey  string
 	siteCheckedAt time.Time
 
+	// siteChecked holds, per static rule name, the site and attribute its
+	// entry in siteWarnings was computed for.
+	siteChecked map[string]string
+
+	// heldDynamic are the dynamic rules kept from the last cycle when there is
+	// no rule store, so a pair leaving RED keeps its limit for a while.
+	heldDynamic []ratelimit.Rule
+
+	// siteAttrWarning says no machine ad defines the site attribute; published
+	// on the pair ads, since dynamic rules test it too.
+	siteAttrWarning string
+
 	// limitInitErr is why the limit manager could not be built, and
 	// uninstalledStatic the static rules that therefore have no limit; both
 	// published on the static ads. Touched only from the advertise cycle.
@@ -770,7 +782,11 @@ func (s *Service) updateScheddLimits() {
 
 	mode := s.enforcement()
 	rules := s.storedRules(ctx)
+	if s.ruleStore() == nil {
+		rules = append(rules, s.heldDynamic...)
+	}
 	dynamic := s.deriveDynamicRules()
+	rules = s.retireDynamicRules(ctx, rules, dynamic, time.Now())
 
 	// Dynamic rules replace whatever the store holds under the same name: the
 	// controller's current conclusion is the authoritative one.
@@ -788,6 +804,12 @@ func (s *Service) updateScheddLimits() {
 	}
 
 	s.persistDynamicRules(ctx, dynamic)
+	s.heldDynamic = s.heldDynamic[:0]
+	for _, r := range rules {
+		if r.Origin == ratelimit.OriginDynamic {
+			s.heldDynamic = append(s.heldDynamic, r)
+		}
+	}
 
 	installable := mode.Installable(rules, time.Now())
 
@@ -807,6 +829,53 @@ func (s *Service) updateScheddLimits() {
 	st := s.limitMgr.installedStats()
 	s.Printf("rate rules: mode=%s stored+derived=%d installable=%d installed=%d allowed=%d skipped=%d ignored=%d",
 		mode, len(rules), len(installable), st.Installed, st.Allowed, st.Skipped, st.Ignored)
+}
+
+// retireDynamicRules drops the dynamic rules among rules whose pair has left
+// RED (is not in red) and whose limit has then gone limitExpirationInactivity
+// without holding back a job, deleting them from the store. A short dip out
+// of RED therefore keeps the limit, and its token bucket, in place, while a
+// pair that recovered is no longer throttled. A rule for a RED pair under
+// another name (from an older naming scheme) is retired at once.
+func (s *Service) retireDynamicRules(ctx context.Context, rules, red []ratelimit.Rule, now time.Time) []ratelimit.Rule {
+	redNames := make(map[string]bool, len(red))
+	redPairs := make(map[UserSitePair]bool, len(red))
+	for _, r := range red {
+		redNames[r.Name] = true
+		redPairs[UserSitePair{User: r.User, Site: r.Site}] = true
+	}
+	kept := rules[:0]
+	for _, r := range rules {
+		if r.Origin != ratelimit.OriginDynamic || redNames[r.Name] {
+			kept = append(kept, r)
+			continue
+		}
+		why := ""
+		if redPairs[UserSitePair{User: r.User, Site: r.Site}] {
+			why = "superseded by the rule for the same pair"
+		} else {
+			idleSince := r.UpdatedAt
+			if s.limitMgr != nil {
+				if hit, ok := s.limitMgr.lastHitOf(r.LimitName()); ok && hit.After(idleSince) {
+					idleSince = hit
+				}
+			}
+			if now.Sub(idleSince) >= limitExpirationInactivity {
+				why = fmt.Sprintf("pair left RED and the limit has held back no job for %s", now.Sub(idleSince).Truncate(time.Second))
+			}
+		}
+		if why == "" {
+			kept = append(kept, r)
+			continue
+		}
+		s.Printf("retiring dynamic rule %s: %s", r.Name, why)
+		if rs := s.ruleStore(); rs != nil {
+			if err := rs.DeleteRule(ctx, r.Name); err != nil {
+				s.Printf("rate rule store delete error for %s: %v", r.Name, err)
+			}
+		}
+	}
+	return kept
 }
 
 // arrivalSignal is the mirror's record-arrival channel when it has one.
@@ -1402,6 +1471,9 @@ func (s *Service) buildLimitAds() []map[string]any {
 			}
 		}
 
+		if s.siteAttrWarning != "" {
+			ad["SiteAttributeWarning"] = s.siteAttrWarning
+		}
 		ads = append(ads, ad)
 	}
 
@@ -2167,6 +2239,9 @@ func (s *Service) buildStaticLimitAds() []map[string]any {
 		}
 		if w := s.siteWarnings[lim.rule.Name]; w != "" {
 			ad["StaticLimitWarning"] = w
+		}
+		if sig := siteSignature(s.siteAttribute, lim.rule); sig != "" {
+			ad["StaticLimitSiteChecked"] = s.siteChecked[lim.rule.Name] == sig
 		}
 		if !lim.lastHit.IsZero() {
 			ad["StaticLimitLastHit"] = lim.lastHit.Unix()

@@ -205,39 +205,47 @@ func reportRules(ctx context.Context, condorCfg *condorconfig.Config, w io.Write
 
 	now := time.Now()
 	status, infoErr := readInfoStatus(cfg.InfoPath)
-	refused := status.refused
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAME\tORIGIN\tRATE\tSELECTOR\tSTATUS\tNOTE")
+	_, _ = fmt.Fprintln(tw, "NAME\tORIGIN\tRATE\tINSTALLED\tSELECTOR\tSTATUS\tNOTE")
 	for _, r := range rules {
-		rate := fmt.Sprintf("%d/%s", r.RateCount, r.Window())
-		if r.RateCount == 0 {
-			rate = "monitor only"
+		st := ruleStatus(r, mode, now)
+		installed := "-"
+		if ad, ok := status.static[r.Name]; ok && st == statusEnforced {
+			switch {
+			case !ad.active:
+				st = statusFailed
+			case ad.rate != r.RateCount || ad.window != r.Window():
+				// The schedd holds an older rate: the update was refused or
+				// has not been pushed yet.
+				st = statusStale
+			}
+			if ad.active {
+				installed = rateText(ad.rate, ad.window)
+			}
 		}
-		status := ruleStatus(r, mode, now)
-		if _, ok := refused[r.Name]; ok && status == statusEnforced {
-			status = statusFailed
-		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Name, r.Origin, rate, selectorOf(r), status, r.Note)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.Name, r.Origin, rateText(r.RateCount, r.Window()), installed, selectorOf(r), st, r.Note)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 
-	out.printf("\n%q means the rule should be installed in the schedd; run -limits to confirm.\n", statusEnforced)
+	out.printf("\nINSTALLED is the rate the schedd holds, from the daemon's last cycle (%s); run -limits to confirm.\n", cfg.InfoPath)
+	out.printf("%s: the schedd holds no limit for the rule. %s: it holds an older rate.\n", statusFailed, statusStale)
 	if infoErr != nil {
-		out.printf("Install errors unknown: %v\n", infoErr)
+		out.printf("Install status unknown: %v\n", infoErr)
 	}
 	for _, w := range status.leaseWarnings {
 		out.printf("Lease: %s\n", w)
 	}
-	if len(refused) > 0 {
-		out.printf("\nNot installed (from %s):\n", cfg.InfoPath)
-		for _, r := range rules {
-			if reason, ok := refused[r.Name]; ok {
-				out.printf("  %s: %s\n", r.Name, reason)
-			}
+	var errs []string
+	for _, r := range rules {
+		if ad, ok := status.static[r.Name]; ok && ad.err != "" {
+			errs = append(errs, fmt.Sprintf("  %s: %s", r.Name, ad.err))
 		}
+	}
+	if len(errs) > 0 {
+		out.printf("\nRefused by the schedd:\n%s\n", strings.Join(errs, "\n"))
 	}
 	if mode == ratelimit.ModeObserving {
 		out.printf("Observing mode withholds dynamic rules; set PELICAN_MANAGER_ENFORCEMENT_MODE = enforcing to apply them.\n")
@@ -290,16 +298,23 @@ func reportSiteWarnings(ctx context.Context, out *report, cfg *config.Config, ru
 
 // infoStatus is what the daemon's info file says about its static limits.
 type infoStatus struct {
-	// refused maps rules whose limit is not installed (StaticLimitActive =
-	// false) to StaticLimitError.
-	refused map[string]string
+	// static is each static rule's ad, by rule name.
+	static map[string]staticAdStatus
 	// leaseWarnings are the distinct StaticLimitLeaseWarning values.
 	leaseWarnings []string
 }
 
+// staticAdStatus is what a static PelicanLimit ad says about its limit.
+type staticAdStatus struct {
+	active bool
+	rate   int
+	window time.Duration
+	err    string
+}
+
 // readInfoStatus reads the daemon's info file for its static limit ads.
 func readInfoStatus(path string) (infoStatus, error) {
-	st := infoStatus{refused: map[string]string{}}
+	st := infoStatus{static: map[string]staticAdStatus{}}
 	if path == "" {
 		return st, fmt.Errorf("PELICAN_MANAGER_INFO_PATH is not set")
 	}
@@ -320,15 +335,17 @@ func readInfoStatus(path string) (infoStatus, error) {
 			seen[w] = true
 			st.leaseWarnings = append(st.leaseWarnings, w)
 		}
-		if active, ok := ad["StaticLimitActive"].(bool); !ok || active {
-			continue
-		}
 		name, _ := ad["RuleName"].(string)
+		active, _ := ad["StaticLimitActive"].(bool)
+		rate, _ := ad["StaticRateLimit"].(float64)
+		window, _ := ad["StaticRateWindow"].(float64)
 		reason, _ := ad["StaticLimitError"].(string)
-		if reason == "" {
-			reason = "not installed"
+		st.static[name] = staticAdStatus{
+			active: active,
+			rate:   int(rate),
+			window: time.Duration(window) * time.Second,
+			err:    reason,
 		}
-		st.refused[name] = reason
 	}
 	sort.Strings(st.leaseWarnings)
 	return st, nil
@@ -337,6 +354,7 @@ func readInfoStatus(path string) (infoStatus, error) {
 // Status words used by reportRules.
 const (
 	statusFailed   = "FAILED"
+	statusStale    = "STALE"
 	statusEnforced = "enforced"
 	statusObserved = "observed"
 	statusDisabled = "disabled"
@@ -406,6 +424,14 @@ func relativeTime(unix int64) string {
 		return "just now"
 	}
 	return d.String() + " ago"
+}
+
+// rateText renders a rate for the tables.
+func rateText(count int, window time.Duration) string {
+	if count == 0 {
+		return "monitor only"
+	}
+	return fmt.Sprintf("%d/%s", count, window)
 }
 
 // untilTime renders a Unix expiry as time remaining.

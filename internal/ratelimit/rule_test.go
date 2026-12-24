@@ -1,8 +1,11 @@
 package ratelimit
 
 import (
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/PelicanPlatform/classad/classad"
 )
 
 func TestParseRule(t *testing.T) {
@@ -134,28 +137,28 @@ func TestClassAdExpression(t *testing.T) {
 		{
 			name: "user and site",
 			rule: Rule{User: "alice", Site: "UCSD"},
-			want: `(JOB.Owner =?= "alice" && TARGET.GLIDEIN_Site =?= "UCSD")`,
+			want: `(JOB.Owner =?= "alice" && ((TARGET.GLIDEIN_Site == "UCSD") =?= true))`,
 		},
 		{
 			name: "single source",
 			rule: Rule{User: "alice", Site: "UCSD", Sources: []string{"osdf://ospool"}},
-			want: `(JOB.Owner =?= "alice" && regexp("(^|[ ,])(((?i:osdf|stash):///?|(?i:pelican)://(?i:osg-htc[.]org)/)ospool([/ ,]|$))", JOB.TransferInput ?: "") && TARGET.GLIDEIN_Site =?= "UCSD")`,
+			want: `(JOB.Owner =?= "alice" && regexp("(^|[[:space:],])(([A-Za-z0-9+.-]*[-+.])?((?i:osdf|stash):///*|(?i:pelican)://(?i:osg-htc[.]org)(:443)?/+)ospool([/?#[:space:],]|$))", JOB.TransferInput ?: "") && ((TARGET.GLIDEIN_Site == "UCSD") =?= true))`,
 		},
 		{
 			name: "several sources are one alternation",
 			rule: Rule{User: "alice", Sources: []string{"osdf:///ospool/a", "https://h.example/b"}},
-			want: `(JOB.Owner =?= "alice" && regexp("(^|[ ,])(((?i:osdf|stash):///?|(?i:pelican)://(?i:osg-htc[.]org)/)ospool/a([/ ,]|$)|(?i:https)://(?i:h[.]example)/b([/ ,]|$))", JOB.TransferInput ?: ""))`,
+			want: `(JOB.Owner =?= "alice" && regexp("(^|[[:space:],])(([A-Za-z0-9+.-]*[-+.])?((?i:osdf|stash):///*|(?i:pelican)://(?i:osg-htc[.]org)(:443)?/+)ospool/+([.]/+)*a([/?#[:space:],]|$)|([A-Za-z0-9+.-]*[-+.])?(?i:https)://(?i:h[.]example)/+b([/?#[:space:],]|$))", JOB.TransferInput ?: ""))`,
 		},
 		{
 			name: "job-ad site attribute maps to the machine attribute",
 			rule: Rule{Site: "UCSD"},
 			attr: "MachineAttrGLIDEIN_ResourceName0",
-			want: `(TARGET.GLIDEIN_ResourceName =?= "UCSD")`,
+			want: `(((TARGET.GLIDEIN_ResourceName == "UCSD") =?= true))`,
 		},
 		{
 			name: "wildcards drop their clauses",
 			rule: Rule{User: "*", Site: "UCSD"},
-			want: `(TARGET.GLIDEIN_Site =?= "UCSD")`,
+			want: `(((TARGET.GLIDEIN_Site == "UCSD") =?= true))`,
 		},
 		{
 			name: "all wildcards matches everything",
@@ -184,11 +187,43 @@ func TestClassAdExpression(t *testing.T) {
 
 func TestLimitName(t *testing.T) {
 	r := Rule{Name: "ligo/ucsd-1", Origin: OriginStatic}
-	if got, want := r.LimitName(), "pelican_static_ligo_ucsd_1"; got != want {
+	if got, want := r.LimitName(), "pelican_static_ligo_ucsd_1_"+ShortHash("ligo/ucsd-1"); got != want {
 		t.Errorf("LimitName() = %q, want %q", got, want)
+	}
+	// A name that needs no sanitizing is kept as is, so limits installed
+	// before hashing was added are still recognized.
+	if got, want := (Rule{Name: "ligo_ucsd", Origin: OriginStatic}).LimitName(), "pelican_static_ligo_ucsd"; got != want {
+		t.Errorf("LimitName() = %q, want %q", got, want)
+	}
+	long := strings.Repeat("a", 45)
+	if (Rule{Name: long, Origin: OriginStatic}).LimitName() == (Rule{Name: long + "b", Origin: OriginStatic}).LimitName() {
+		t.Error("names that differ after the 40th character share a limit")
 	}
 	d := Rule{Name: "ligo/ucsd-1", Origin: OriginDynamic}
 	if d.LimitName() == r.LimitName() {
 		t.Error("static and dynamic rules with the same name must not collide in the schedd")
+	}
+}
+
+// TestSiteClauseIsCaseInsensitiveAndUndefinedSafe: the site test matches the
+// machine's value in any case, and a machine without the attribute (or with a
+// non-string one) is a non-match, not undefined.
+func TestSiteClauseIsCaseInsensitiveAndUndefinedSafe(t *testing.T) {
+	clause := strings.ReplaceAll(SiteClause("GLIDEIN_Site", "UCSD"), "TARGET.", "")
+	for machine, want := range map[string]bool{
+		`GLIDEIN_Site = "UCSD"`: true,
+		`GLIDEIN_Site = "ucsd"`: true,
+		`GLIDEIN_Site = "PSU"`:  false,
+		`Other = 1`:             false,
+		`GLIDEIN_Site = 7`:      false,
+	} {
+		ad, err := classad.Parse("[" + machine + "; m = " + clause + "]")
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		got, ok := ad.EvaluateAttrBool("m")
+		if !ok || got != want {
+			t.Errorf("%s: m = %v (bool %v), want %v", machine, got, ok, want)
+		}
 	}
 }

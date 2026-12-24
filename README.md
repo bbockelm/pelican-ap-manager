@@ -186,7 +186,9 @@ One macro per rule rather than one macro holding all of them, so a rule can be d
 
 Values with spaces must be quoted: `note="incident 4471"`.
 
-A `sources=` prefix matches at a path-component boundary: `osdf:///ospool/ligo` matches `osdf:///ospool/ligo/run1/x.dat`, not `osdf:///ospool/ligo2/x.dat`. The OSDF spellings `osdf:///ns`, `osdf://ns`, `stash:///ns`, `pelican://osg-htc.org/ns` and a bare `/ns` are equivalent, as prefix and as job input. Other URLs match on scheme, host and path. Scheme and host are case-insensitive; the path is not. A prefix may not contain whitespace, `,`, `"`, `\`, `^`, `[` or `]`.
+A `sources=` prefix matches at a path-component boundary: `osdf:///ospool/ligo` matches `osdf:///ospool/ligo/run1/x.dat`, not `osdf:///ospool/ligo2/x.dat`. The OSDF spellings `osdf:///ns`, `osdf://ns`, `stash:///ns`, `pelican://osg-htc.org[:443]/ns` and a bare `/ns` are equivalent, as prefix and as job input. Other URLs match on scheme, host and path. Scheme and host are case-insensitive; the path is not. As HTCondor does, a credential-scoped input (`name+osdf://`, `name.osdf://`, `name-osdf://`) counts as its final scheme. `?` and `#` end a path component, and repeated slashes and `/./` are ignored. A prefix may not contain whitespace, `,`, `"`, `\`, `^`, `[` or `]`.
+
+`sources=` reads `TransferInput`; URLs that `PROTECTED_URL_TRANSFER_MAPFILE` moves into `TransferInputFilesFrom_*` are not seen.
 
 **A malformed rule stops the daemon.** That is deliberate: an admin who believes a limit is in force when a typo silently dropped it is worse off than one whose daemon refuses to start. Check the log if `pelican-man` will not come up.
 
@@ -194,7 +196,7 @@ A `sources=` prefix matches at a path-component boundary: `osdf:///ospool/ligo` 
 
 `PELICAN_MANAGER_SITE_ATTRIBUTE` names the job-ad attribute that records the execution site, which is what job and transfer history carry. The schedd copies machine attribute `X` into the job as `MachineAttrX0` when `X` is listed in `SYSTEM_JOB_MACHINE_ATTRS`.
 
-A `site=` limit is evaluated against the matched machine ad, so it tests `X` itself: `MachineAttrGLIDEIN_ResourceName0` becomes `TARGET.GLIDEIN_ResourceName`. A name not of the form `MachineAttr<X>0` is used unchanged for both.
+A `site=` limit is evaluated against the matched machine ad, so it tests `X` itself: `MachineAttrGLIDEIN_ResourceName0` becomes `TARGET.GLIDEIN_ResourceName`, as do `MATCH_EXP_JOB_GLIDEIN_ResourceName` and `MATCH_GLIDEIN_ResourceName`. Any other name is used unchanged for both. The site value is compared case-insensitively; a machine without the attribute does not match.
 
 The daemon logs the machine attribute at startup. Every 10 minutes, and whenever the rule set changes, it asks the collector whether some machine ad carries each static rule's site; a rule with none gets a `StaticLimitWarning`.
 
@@ -232,13 +234,15 @@ That is deliberate. These limits exist only because `pelican-man` decided they s
 
 This pairs with `DC_DAEMON_LIST`. A daemon that *hangs* rather than crashes stops sending `DC_CHILDALIVE`, so `condor_master` kills it — and a killed daemon stops renewing, so its limits lapse on schedule.
 
-Schedds that refill a limit's token bucket on renewal over-admit by up to `rate` jobs per renewal. To make that negligible, raise `STARTUP_LIMIT_MAX_EXPIRATION` on the schedd:
+Schedds that refill a limit's token bucket on renewal over-admit by up to `rate` jobs per renewal. The shipped configuration makes that rare:
 
 ```
-STARTUP_LIMIT_MAX_EXPIRATION = 21600   # 6h lease, renewed every 4h
+SCHEDD.STARTUP_LIMIT_MAX_EXPIRATION = 21600   # 6h lease, renewed every 4h
 ```
 
 A crashed `pelican-man` then leaves its limits in force for up to that long.
+
+A limit whose rule is removed, or a dynamic rule withheld by observing mode, is released in the next cycle. A dynamic rule whose pair leaves RED is kept until its limit has held back no job for 10 minutes, then deleted from the store. After a restart, `pelican-man` keeps only unexpired limits that match a current rule; it releases any other limit carrying its tag.
 
 `PELICAN_MANAGER_LIMIT_LEASE` shortens the lease; a value above `STARTUP_LIMIT_MAX_EXPIRATION` is capped to it, with a warning.
 
@@ -456,7 +460,7 @@ Attribute references: [summary ads](docs/pelican-summary-ad-attributes.md), [lim
 Check `PelicanManagerLog` for `limit manager init error`. The manager locates the schedd through `PELICAN_MANAGER_COLLECTOR_HOST`; if the collector is unreachable or the schedd name matches nothing, rate limiting is disabled and the daemon otherwise runs normally. `PELICAN_MANAGER_SCHEDD_NAME` may be set to a name no schedd advertises.
 
 **A `site=` rule never matches.**
-`pelican-man -rules` prints the machine attribute `site=` tests and warns when no machine ad in the collector defines it or carries the rule's site; the same warning is `StaticLimitWarning` on the rule's `PelicanLimit` ad and an error in `PelicanManagerLog`. Check a real machine ad: `condor_status -af GLIDEIN_ResourceName | sort | uniq -c`.
+`pelican-man -rules` prints the machine attribute `site=` tests and warns when no machine ad in the collector defines it or carries the rule's site; the same warning is `StaticLimitWarning` on the rule's `PelicanLimit` ad and an error in `PelicanManagerLog`. Dynamic limits test the same attribute; when no machine ad defines it, the pair ads carry `SiteAttributeWarning`. Check a real machine ad: `condor_status -af GLIDEIN_ResourceName | sort | uniq -c`.
 
 **`pelican-man` will not start.**
 A malformed rate rule is fatal by design. The log names the offending macro and what it could not parse.
