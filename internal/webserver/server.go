@@ -192,9 +192,11 @@ func newMux(handlers *Handlers, htcondorHandler *httpserver.Handler, logger *htc
 type httpTimeouts struct {
 	// header bounds the TLS handshake and reading a request's headers.
 	header time.Duration
-	// progress bounds each single read of a request body and each single
-	// write of a response (see withProgressDeadlines). There is no limit on a
-	// whole request: a sandbox tarball takes as long as it takes.
+	// progress bounds each read of a request body, each write of up to 64 KiB
+	// of a response, and the discard of an unread body; a body must also
+	// arrive at 64 KiB per progress spent waiting (see withProgressDeadlines).
+	// There is no limit on a whole request: a sandbox tarball takes as long
+	// as it takes.
 	progress time.Duration
 	// idle bounds how long a kept-alive connection waits for its next request.
 	idle time.Duration

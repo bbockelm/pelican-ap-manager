@@ -4,11 +4,13 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,20 +22,22 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// The timeouts these tests run the server with. Short, so a transfer that
-// outlasts them several times over still finishes in about a second.
+// testProgress is the limit for tests where the peer stalls or the handler
+// waits: short, since nothing has to keep moving within it.
 const testProgress = 250 * time.Millisecond
 
-func testTimeouts() httpTimeouts {
-	return httpTimeouts{header: testProgress, progress: testProgress, idle: time.Minute}
-}
+// steadyLimit is the limit for tests where a transfer must keep moving within
+// it. Long enough that a loaded test machine pausing a goroutine does not look
+// like a stalled peer; each such transfer is paced to take at least three
+// times as long.
+const steadyLimit = time.Second
 
 // startTimeoutServer serves handler over TLS with the production server
-// settings and the short test timeouts.
-func startTimeoutServer(t *testing.T, handler http.Handler) *httptest.Server {
+// settings and progress as the header and progress limits.
+func startTimeoutServer(t *testing.T, handler http.Handler, progress time.Duration) *httptest.Server {
 	t.Helper()
 	ts := httptest.NewUnstartedServer(nil)
-	ts.Config = newHTTPServer(handler, testTimeouts())
+	ts.Config = newHTTPServer(handler, httpTimeouts{header: progress, progress: progress, idle: time.Minute})
 	ts.StartTLS()
 	t.Cleanup(ts.Close)
 	return ts
@@ -42,7 +46,7 @@ func startTimeoutServer(t *testing.T, handler http.Handler) *httptest.Server {
 // sandboxTestServer registers one job whose Iwd holds a file of the given size
 // and serves the real sandbox routes for it. It returns the server, the job's
 // token and its Iwd.
-func sandboxTestServer(t *testing.T, inputSize int) (*httptest.Server, string, string) {
+func sandboxTestServer(t *testing.T, inputSize int, progress time.Duration) (*httptest.Server, string, string) {
 	t.Helper()
 	db, err := NewDB(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -65,7 +69,7 @@ func sandboxTestServer(t *testing.T, inputSize int) (*httptest.Server, string, s
 	}
 
 	handlers := NewHandlers(db, createTestLogger(t), "", "localhost:0")
-	ts := startTimeoutServer(t, newMux(handlers, nil, createTestLogger(t)))
+	ts := startTimeoutServer(t, newMux(handlers, nil, createTestLogger(t)), progress)
 	return ts, token, iwd
 }
 
@@ -102,8 +106,9 @@ func getInput(t *testing.T, ts *httptest.Server, token string) *http.Response {
 	return resp
 }
 
-// pacedReader reads at most chunk bytes per call and waits pause before each
-// read: steady progress, slower than the server can produce.
+// pacedReader waits pause, then reads up to chunk bytes, filling as much of
+// them as the stream allows: steady progress, slower than the server can
+// produce.
 type pacedReader struct {
 	r     io.Reader
 	chunk int
@@ -115,19 +120,30 @@ func (p *pacedReader) Read(b []byte) (int, error) {
 	if len(b) > p.chunk {
 		b = b[:p.chunk]
 	}
-	return p.r.Read(b)
+	n := 0
+	for n < len(b) {
+		m, err := p.r.Read(b[n:])
+		n += m
+		if err != nil {
+			if err == io.EOF && n > 0 {
+				return n, nil // the next read reports EOF
+			}
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 // A client that downloads an input sandbox steadily but slowly must receive
 // all of it, however long the whole download takes.
 func TestSlowInputDownloadCompletes(t *testing.T) {
-	ts, token, _ := sandboxTestServer(t, inputSize)
+	ts, token, _ := sandboxTestServer(t, inputSize, steadyLimit)
 
 	start := time.Now()
 	resp := getInput(t, ts, token)
-	// 128 KiB every 10ms: about 1.3s for the whole sandbox, five times the
-	// limit, with each pause a small fraction of it.
-	slow := &pacedReader{r: resp.Body, chunk: 128 << 10, pause: 10 * time.Millisecond}
+	// At most 64 KiB every 15ms: at least 3.8s for the whole sandbox, with
+	// each pause a small fraction of the limit.
+	slow := &pacedReader{r: resp.Body, chunk: 64 << 10, pause: 15 * time.Millisecond}
 	zr, err := zstd.NewReader(slow)
 	if err != nil {
 		t.Fatal(err)
@@ -145,14 +161,14 @@ func TestSlowInputDownloadCompletes(t *testing.T) {
 	if n != inputSize {
 		t.Fatalf("got %d bytes of %s, want %d", n, hdr.Name, inputSize)
 	}
-	if elapsed := time.Since(start); elapsed < 3*testProgress {
-		t.Fatalf("download took %v; the test needs it to outlast the %v limit", elapsed, testProgress)
+	if elapsed := time.Since(start); elapsed < 3*steadyLimit {
+		t.Fatalf("download took %v; the test needs it to outlast the %v limit", elapsed, steadyLimit)
 	}
 }
 
 // A client that stops reading must still be cut off.
 func TestStalledInputDownloadIsCutOff(t *testing.T) {
-	ts, token, _ := sandboxTestServer(t, inputSize)
+	ts, token, _ := sandboxTestServer(t, inputSize, testProgress)
 
 	resp := getInput(t, ts, token)
 	if _, err := io.ReadFull(resp.Body, make([]byte, 64<<10)); err != nil {
@@ -201,7 +217,7 @@ func putOutput(ts *httptest.Server, token string, body io.Reader) (*http.Respons
 // A client that uploads an output sandbox steadily but slowly must have all of
 // it accepted, however long the whole upload takes.
 func TestSlowOutputUploadCompletes(t *testing.T) {
-	ts, token, iwd := sandboxTestServer(t, 0)
+	ts, token, iwd := sandboxTestServer(t, 0, steadyLimit)
 
 	content := randomBytes(t, 1<<20)
 	tarball := outputTarball(t, content)
@@ -209,11 +225,12 @@ func TestSlowOutputUploadCompletes(t *testing.T) {
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() })
 	go func() {
-		// 40 pieces 25ms apart: about 1s in all, four times the limit.
+		// 40 pieces 90ms apart: 3.6s in all, with each pause a small
+		// fraction of the limit.
 		const pieces = 40
 		step := (len(tarball) + pieces - 1) / pieces
 		for off := 0; off < len(tarball); off += step {
-			time.Sleep(25 * time.Millisecond)
+			time.Sleep(90 * time.Millisecond)
 			end := min(off+step, len(tarball))
 			if _, err := pw.Write(tarball[off:end]); err != nil {
 				pw.CloseWithError(err)
@@ -233,8 +250,8 @@ func TestSlowOutputUploadCompletes(t *testing.T) {
 		msg, _ := io.ReadAll(resp.Body)
 		t.Fatalf("upload cut off after %v: status %d: %s", time.Since(start), resp.StatusCode, msg)
 	}
-	if elapsed := time.Since(start); elapsed < 3*testProgress {
-		t.Fatalf("upload took %v; the test needs it to outlast the %v limit", elapsed, testProgress)
+	if elapsed := time.Since(start); elapsed < 3*steadyLimit {
+		t.Fatalf("upload took %v; the test needs it to outlast the %v limit", elapsed, steadyLimit)
 	}
 	got, err := os.ReadFile(filepath.Join(iwd, "job.out"))
 	if err != nil {
@@ -247,7 +264,7 @@ func TestSlowOutputUploadCompletes(t *testing.T) {
 
 // A client that stops sending its upload must still be cut off.
 func TestStalledOutputUploadIsCutOff(t *testing.T) {
-	ts, token, _ := sandboxTestServer(t, 0)
+	ts, token, _ := sandboxTestServer(t, 0, testProgress)
 
 	tarball := outputTarball(t, randomBytes(t, 1<<20))
 	// A raw connection, so the client is exactly as stalled as the test says:
@@ -291,7 +308,7 @@ func isTimeout(err error) bool {
 
 // A client that never finishes sending its request headers is cut off.
 func TestStalledRequestHeadersAreCutOff(t *testing.T) {
-	ts, _, _ := sandboxTestServer(t, 0)
+	ts, _, _ := sandboxTestServer(t, 0, testProgress)
 
 	conn := dialTestServer(t, ts)
 	if _, err := io.WriteString(conn, "GET /sandboxes/1.0/input HTTP/1.1\r\nHost: x\r\n"); err != nil {
@@ -339,7 +356,7 @@ func TestQuietHandlerIsNotCutOff(t *testing.T) {
 	}
 	for name, h := range cases {
 		t.Run(name, func(t *testing.T) {
-			ts := startTimeoutServer(t, h)
+			ts := startTimeoutServer(t, h, testProgress)
 			resp, err := ts.Client().Post(ts.URL, "text/plain", strings.NewReader("request"))
 			if err != nil {
 				t.Fatalf("POST: %v", err)
@@ -350,5 +367,78 @@ func TestQuietHandlerIsNotCutOff(t *testing.T) {
 				t.Fatalf("got %q, %v; want \"done\"", body, err)
 			}
 		})
+	}
+}
+
+// smallBufferListener shrinks each accepted connection's send buffer, so a
+// write cannot complete into the kernel ahead of the reader.
+type smallBufferListener struct{ net.Listener }
+
+func (l smallBufferListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetWriteBuffer(64 << 10)
+	}
+	return c, err
+}
+
+// One Write of a large buffer to a client that reads steadily, but takes
+// longer than the limit to read all of it, must be delivered whole.
+func TestLargeWriteToSteadyReaderCompletes(t *testing.T) {
+	const size = 8 << 20
+	payload := randomBytes(t, size)
+	ts := httptest.NewUnstartedServer(nil)
+	ts.Listener = smallBufferListener{ts.Listener}
+	ts.Config = newHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}), httpTimeouts{header: steadyLimit, progress: steadyLimit, idle: time.Minute})
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+
+	tr := ts.Client().Transport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetReadBuffer(64 << 10)
+		}
+		return c, err
+	}
+	client := &http.Client{Transport: tr}
+	t.Cleanup(tr.CloseIdleConnections)
+
+	start := time.Now()
+	resp, err := client.Get(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	// At most 32 KiB every 10ms: at least 2.5s for the payload, with each
+	// pause a small fraction of the limit.
+	n, err := drain(&pacedReader{r: resp.Body, chunk: 32 << 10, pause: 10 * time.Millisecond}, 32<<10)
+	if err != nil {
+		t.Fatalf("response cut off after %d bytes and %v: %v", n, time.Since(start), err)
+	}
+	if n != size {
+		t.Fatalf("got %d bytes, want %d", n, size)
+	}
+	if elapsed := time.Since(start); elapsed < 2*steadyLimit {
+		t.Fatalf("download took %v; the test needs it to outlast the %v limit", elapsed, steadyLimit)
+	}
+}
+
+// drain reads r to the end in reads of bufSize, which io.Copy into
+// io.Discard would split into smaller ones.
+func drain(r io.Reader, bufSize int) (int64, error) {
+	buf := make([]byte, bufSize)
+	var n int64
+	for {
+		m, err := r.Read(buf)
+		n += int64(m)
+		if err == io.EOF {
+			return n, nil
+		}
+		if err != nil {
+			return n, err
+		}
 	}
 }
