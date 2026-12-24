@@ -39,6 +39,10 @@ type fakeFed struct {
 	genHeader  string
 	// originDelay stalls object reads.
 	originDelay time.Duration
+	// originByAuth, when it answers, decides the origin's status from the
+	// request's Authorization header; every header seen is kept in auths.
+	originByAuth func(auth string) (int, bool)
+	auths        map[string]int
 
 	directorHits atomic.Int64
 	originHits   atomic.Int64
@@ -104,9 +108,19 @@ func newFakeFed(t *testing.T) *fakeFed {
 		if strings.HasPrefix(r.URL.Path, "/originB/") {
 			key = r.URL.Path
 		}
+		auth := r.Header.Get("Authorization")
 		f.mu.Lock()
 		status, ok := f.origin[key]
 		delay := f.originDelay
+		if f.originByAuth != nil {
+			if st, decided := f.originByAuth(auth); decided {
+				status, ok = st, true
+			}
+		}
+		if f.auths == nil {
+			f.auths = map[string]int{}
+		}
+		f.auths[auth]++
 		f.mu.Unlock()
 		if delay > 0 {
 			time.Sleep(delay)
@@ -138,6 +152,19 @@ func (f *fakeFed) setOrigin(objPath string, status int) {
 	f.mu.Lock()
 	f.origin[objPath] = status
 	f.mu.Unlock()
+}
+
+func (f *fakeFed) setOriginByAuth(fn func(auth string) (int, bool)) {
+	f.mu.Lock()
+	f.originByAuth = fn
+	f.mu.Unlock()
+}
+
+// readsWith returns how many object reads presented auth.
+func (f *fakeFed) readsWith(auth string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.auths[auth]
 }
 
 func (f *fakeFed) setOrigins(names ...string) {

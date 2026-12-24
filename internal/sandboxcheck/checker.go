@@ -158,7 +158,12 @@ type JobVerdict struct {
 // across every job and credential that references it. Unlike a job's verdict
 // it ignores the submission-time and confirmation rules: an object every
 // origin reported missing reads not-found here at once.
-
+//
+// In a namespace that requires a token, a result is about the credential
+// presented as much as the object. Such a result is the URL's state only when
+// no job's read of the URL returned data in the cycle, and its Detail then
+// says so: one owner's refused credential is not reported against an object
+// another owner's credential read.
 type URLState struct {
 	State     State
 	Detail    string
@@ -487,6 +492,9 @@ type authPlan struct {
 	// notFoundDecisive: a 404 to this read is about the object -- the
 	// namespace is public, or the credential's claims cover the object.
 	notFoundDecisive bool
+	// credBound: the namespace requires a token, so results depend on the
+	// credential presented.
+	credBound bool
 	// denialDecisive: a refusal of this read speaks for the credential the
 	// plugin presents, and the claims agree it cannot read the object. Only
 	// when the job has exactly one credential and the URL names none: the
@@ -572,7 +580,7 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 
 	// Verdicts.
 	verdicts := map[JobID]JobVerdict{}
-	byURL := map[string]URLState{}
+	urls := map[string]*urlAgg{}
 	counts := Stats{InputStates: map[State]int{}}
 	for i, w := range work {
 		iv, raw := c.evaluate(w, plans[i], cfg)
@@ -585,9 +593,16 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 			v.HoldReason = holdReason(w, iv)
 		}
 		verdicts[w.job.ID] = v
-		if cur, ok := byURL[w.in.Key]; !ok || raw.State.Severity() > cur.State.Severity() {
-			byURL[w.in.Key] = raw
+		a := urls[w.in.Key]
+		if a == nil {
+			a = &urlAgg{}
+			urls[w.in.Key] = a
 		}
+		a.add(raw, plans[i].credBound)
+	}
+	byURL := make(map[string]URLState, len(urls))
+	for k, a := range urls {
+		byURL[k] = a.state()
 	}
 
 	var holdable []JobVerdict
@@ -672,6 +687,45 @@ func topOwners(owners map[string]*OwnerCount, n int) []OwnerCount {
 		out = out[:n]
 	}
 	return out
+}
+
+// urlAgg combines one cycle's results for an object URL into its URLState.
+type urlAgg struct {
+	read    bool // some job's read returned data
+	object  URLState
+	hasObj  bool
+	cred    URLState
+	hasCred bool
+}
+
+// add records one job input's URL-level result; credBound marks a result that
+// depends on the job's credential.
+func (a *urlAgg) add(raw URLState, credBound bool) {
+	if raw.State == StateOK {
+		a.read = true
+	}
+	if credBound && raw.State != StateOK {
+		if !a.hasCred || raw.State.Severity() > a.cred.State.Severity() {
+			a.cred, a.hasCred = raw, true
+		}
+		return
+	}
+	if !a.hasObj || raw.State.Severity() > a.object.State.Severity() {
+		a.object, a.hasObj = raw, true
+	}
+}
+
+// state is the URL's state: the worst result about the object, and a
+// credential-bound one only when no job's read returned data.
+func (a *urlAgg) state() URLState {
+	if !a.hasCred || a.read || (a.hasObj && a.object.State.Severity() >= a.cred.State.Severity()) {
+		return a.object
+	}
+	st := a.cred
+	if st.Detail != "" {
+		st.Detail += "; no job's credential read it this cycle"
+	}
+	return st
 }
 
 // expire drops director results past their lifetime, and rounds old enough
@@ -777,7 +831,7 @@ func (c *Checker) planAuth(w jobInput, ns NamespaceInfo, cache map[string]credLo
 	if !ns.RequireToken {
 		return authPlan{static: coverYes, usable: true, notFoundDecisive: true}
 	}
-	var p authPlan
+	p := authPlan{credBound: true}
 	if c.creds == nil {
 		p.static, p.detail = coverUnknown, "credential lookup is not configured"
 		return p

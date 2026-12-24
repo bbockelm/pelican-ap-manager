@@ -128,13 +128,15 @@ Distribution statistics for transfer rates (bytes/sec) of successful attempts in
 | `ValidationCheckedAt` | Integer | Unix time the check behind `ValidationState` started |
 | `ValidationError` | String | `<url>: <detail>` for the object behind `ValidationState`; absent when it is `ok`. The detail is a fixed description and status code; remote response bodies are not included |
 
+A sandbox ad covers every job that reads its objects, whoever owns them. In a namespace that requires a token, a result reflects the credential presented as much as the object, so it sets an object's state only when no job's read of the object returned data in the cycle; the detail then ends `no job's credential read it this cycle`. A credential refused for one owner does not mark an object another owner's credential read.
+
 States:
 
 | State | Meaning |
 |-------|---------|
 | `ok` | The origin returned the first byte |
 | `not-found` | Every listed origin returned 404 (for a job: confirmed by two observations after its submission) |
-| `denied` | Every listed origin refused the job's only credential, whose issuer or scopes do not cover the object (for a job: confirmed by two observations after its submission) |
+| `denied` | Every listed origin refused the credential presented, and no job's credential read the object (for a job: refused its only credential, whose issuer or scopes do not cover the object, confirmed by two observations after its submission) |
 | `error` | The last check failed transiently (timeout, 5xx, unreachable, other director error); retried |
 | `pending` | Not yet checked (rate limited), or a not-found or denied observation awaits confirmation |
 | `unknown` | Not decidable: no readable credential, credential expired, origin reads disabled, federation not in `PELICAN_MANAGER_SANDBOX_FEDERATIONS`, no origin accepting direct reads, a non-https origin, an incomplete origin list, the director's own not-found, origins disagreeing, or a refusal that may not concern the credential the plugin presents |
