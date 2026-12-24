@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	htcondor "github.com/htcondor/golang-htcondor"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -195,13 +196,14 @@ func (h *Handler) cachedAds(ctx context.Context) collectorAds {
 	}
 }
 
-// queryAds reads the page's ads from the collector. The query outlives a
-// caller that goes away, since other loads may be waiting on it.
+// queryAds reads the page's ads from the collector. The query is the
+// daemon's own work, not the caller's, and outlives a caller that goes away,
+// since other loads may be waiting on it.
 func (h *Handler) queryAds() collectorAds {
 	if h.cfg.Source == nil {
 		return collectorAds{err: fmt.Errorf("no collector configured")}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	ctx, cancel := context.WithTimeout(htcondor.WithDaemonCredential(context.Background(), "status page"), queryTimeout)
 	defer cancel()
 
 	scheddMatch := "ScheddName =?= " + classAdString(h.cfg.ScheddName)

@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	htcondor "github.com/htcondor/golang-htcondor"
 )
 
 // Concurrent page loads share one reading of the collector.
@@ -125,5 +127,19 @@ func TestStaticFilesSkipIdentity(t *testing.T) {
 	}
 	if resp, _ := get(t, h, Path); resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("the page itself: status %d, want 401", resp.StatusCode)
+	}
+}
+
+// The collector query is the daemon's own work.
+func TestQueryUsesDaemonCredential(t *testing.T) {
+	src := &fakeSource{ads: sampleAds(t, "")}
+	get(t, New(adminConfig(src)), Path)
+	if len(src.contexts) == 0 {
+		t.Fatal("no query")
+	}
+	for _, ctx := range src.contexts {
+		if origin, reason := htcondor.CredentialOriginFromContext(ctx); origin != htcondor.OriginDaemon || reason != "status page" {
+			t.Errorf("query context: origin %v, reason %q", origin, reason)
+		}
 	}
 }
