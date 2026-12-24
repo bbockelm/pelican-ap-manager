@@ -3,11 +3,9 @@ package config
 import (
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/PelicanPlatform/classad/classad"
 	"github.com/bbockelm/pelican-ap-manager/internal/hookapi"
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
@@ -313,8 +311,8 @@ func LoadFrom(condorCfg *condorconfig.Config) (*Config, error) {
 		cfg.EpochDBAddress = cfg.RuleDBAddress
 	}
 	if v := firstStringMacro(condorCfg, macroEpochDBWatch); v != "" {
-		b, err := strconv.ParseBool(strings.TrimSpace(v))
-		if err != nil {
+		b, ok := condorconfig.StringIsBooleanParam(strings.TrimSpace(v))
+		if !ok {
 			return nil, fmt.Errorf("%s: %q is not a boolean", macroEpochDBWatch, v)
 		}
 		cfg.EpochDBWatch = b
@@ -342,7 +340,7 @@ func LoadFrom(condorCfg *condorconfig.Config) (*Config, error) {
 		cfg.DBMaxLag = d
 	}
 	if v := firstStringMacro(condorCfg, macroDBMaxLagBytes); v != "" {
-		n, perr := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		n, perr := condorconfig.ParseInteger(strings.TrimSpace(v))
 		if perr != nil || n < 0 {
 			return nil, fmt.Errorf("invalid %s: %q is not a byte count", macroDBMaxLagBytes, v)
 		}
@@ -407,9 +405,13 @@ func loadStaticRules(condorCfg *condorconfig.Config) ([]ratelimit.Rule, error) {
 		return nil, nil
 	}
 
+	names, err := condorconfig.ParseList(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", macroRateRules, err)
+	}
 	var rules []ratelimit.Rule
 	seen := make(map[string]bool)
-	for _, name := range strings.Split(raw, ",") {
+	for _, name := range names {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
@@ -604,8 +606,9 @@ func readCollectorAddressFile(logDir string) string {
 // name, and the value evaluated as a ClassAd expression (param_integer), so
 // 6*3600 is 21600. Unset means the schedd's built-in default, which is why
 // this returns the default rather than zero: an unset knob still clamps. A
-// value that does not evaluate to a positive number also yields the default,
-// with a warning.
+// value that is not a positive whole number of seconds also yields the
+// default, with a warning; that includes a fractional result, a boolean and
+// an overflow, which the schedd would truncate, read as 1/0 or wrap.
 //
 // This is this host's configuration. The schedd may see a different value
 // (not reconfigured yet, a local name prefix); the limit manager schedules
@@ -622,33 +625,11 @@ func scheddMaxExpiration(cfg *condorconfig.Config) (time.Duration, string) {
 	if !ok || v == "" {
 		return defaultScheddLimitMaxExpiration, ""
 	}
-	secs, err := evalParamInteger(v)
+	secs, err := condorconfig.ParseInteger(v)
 	if err != nil || secs <= 0 {
 		return defaultScheddLimitMaxExpiration, fmt.Sprintf(
 			"cannot read %s = %q as a positive number of seconds; assuming the schedd default %s",
 			name, v, defaultScheddLimitMaxExpiration)
 	}
 	return time.Duration(secs) * time.Second, ""
-}
-
-// evalParamInteger evaluates a configuration value the way param_integer
-// does: an integer literal, or a ClassAd expression yielding a number (a real
-// is truncated).
-func evalParamInteger(v string) (int64, error) {
-	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-		return n, nil
-	}
-	expr, err := classad.ParseExpr(v)
-	if err != nil {
-		return 0, err
-	}
-	val := expr.Eval(classad.New())
-	switch {
-	case val.IsInteger():
-		return val.IntValue()
-	case val.IsReal():
-		f, err := val.RealValue()
-		return int64(f), err
-	}
-	return 0, fmt.Errorf("%q is not a number", v)
 }

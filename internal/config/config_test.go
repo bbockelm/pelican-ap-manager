@@ -342,6 +342,54 @@ func TestDBLagKnobs(t *testing.T) {
 	if cfg.DBMaxLag != 30*time.Second || cfg.DBMaxLagBytes != 65536 {
 		t.Errorf("knobs = %v / %d, want 30s / 65536", cfg.DBMaxLag, cfg.DBMaxLagBytes)
 	}
+
+	// Read as param_integer reads an integer, so an expression works.
+	cfg, err = LoadFrom(newCondorConfig(t, map[string]string{
+		"PELICAN_MANAGER_DB_MAX_LAG_BYTES": "64 * 1024",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	if cfg.DBMaxLagBytes != 65536 {
+		t.Errorf("DBMaxLagBytes = %d, want 65536", cfg.DBMaxLagBytes)
+	}
+}
+
+// TestEpochDBWatchReadsAsHTCondorBoolean: the knob takes the spellings
+// HTCondor's param_boolean takes, and refuses the rest.
+func TestEpochDBWatchReadsAsHTCondorBoolean(t *testing.T) {
+	for v, want := range map[string]bool{"true": true, "True": true, "1": true, "false": false, "0": false} {
+		cfg, err := LoadFrom(newCondorConfig(t, map[string]string{"PELICAN_MANAGER_EPOCH_DB_WATCH": v}))
+		if err != nil {
+			t.Fatalf("%q: LoadFrom: %v", v, err)
+		}
+		if cfg.EpochDBWatch != want {
+			t.Errorf("%q: EpochDBWatch = %v, want %v", v, cfg.EpochDBWatch, want)
+		}
+	}
+	for _, bad := range []string{"maybe", "yes"} {
+		if _, err := LoadFrom(newCondorConfig(t, map[string]string{"PELICAN_MANAGER_EPOCH_DB_WATCH": bad})); err == nil {
+			t.Errorf("accepted %q as a boolean", bad)
+		}
+	}
+}
+
+// TestRateRulesListReadsAsHTCondorList: the list of rule names is split as
+// HTCondor splits a list, on commas or whitespace.
+func TestRateRulesListReadsAsHTCondorList(t *testing.T) {
+	for _, list := range []string{"ligo_ucsd, psu_all", "ligo_ucsd psu_all", "ligo_ucsd,psu_all,"} {
+		cfg, err := LoadFrom(newCondorConfig(t, map[string]string{
+			"PELICAN_MANAGER_RATE_RULES":          list,
+			"PELICAN_MANAGER_RATE_RULE_LIGO_UCSD": `user=ligo site=UCSD rate=20 window=60s`,
+			"PELICAN_MANAGER_RATE_RULE_PSU_ALL":   `site=PSU-LIGO rate=5 window=2m`,
+		}))
+		if err != nil {
+			t.Fatalf("%q: LoadFrom: %v", list, err)
+		}
+		if len(cfg.StaticRules) != 2 {
+			t.Errorf("%q: %d rules, want 2", list, len(cfg.StaticRules))
+		}
+	}
 }
 
 // TestDBLagBytesRejectsNonsense: a byte count that does not parse is a
@@ -371,6 +419,13 @@ func TestScheddMaxExpirationIsReadAsTheScheddWould(t *testing.T) {
 		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "600", "SCHEDD.STARTUP_LIMIT_MAX_EXPIRATION": "7200"}, 2 * time.Hour, false},
 		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "six hours"}, 5 * time.Minute, true},
 		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "-5"}, 5 * time.Minute, true},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "1.5 * 3600"}, 90 * time.Minute, false},
+		// Values the schedd reads with a loss are refused rather than
+		// guessed at: it would truncate 1800.5, read true as 1, and wrap
+		// the overflow.
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "1800.5"}, 5 * time.Minute, true},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "true"}, 5 * time.Minute, true},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "9223372036854775807 * 2"}, 5 * time.Minute, true},
 	}
 	for _, c := range cases {
 		cfg, err := LoadFrom(newCondorConfig(t, c.macros))

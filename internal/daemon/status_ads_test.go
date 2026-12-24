@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bbockelm/cedar/security"
 	"github.com/bbockelm/pelican-ap-manager/internal/hookapi"
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
 	"github.com/bbockelm/pelican-ap-manager/internal/sandboxcheck"
 	"github.com/bbockelm/pelican-ap-manager/internal/shadowhook"
+	"github.com/htcondor/cedar/security"
 	htcondor "github.com/htcondor/golang-htcondor"
 )
 
