@@ -54,9 +54,14 @@ func NewHandlers(db *DB, logger *logging.Logger, socketPath, listenAddress strin
 		selfUID:         os.Geteuid(),
 		lookupUID:       lookupAccountUID,
 		peerCredentials: func(r *http.Request) (int, int) { return getSocketCredentials(r, logger) },
-		switchesAccount: func() bool { return droppriv.DefaultManager().Enabled() },
+		switchesAccount: managerSwitchesAccount,
 	}
 }
+
+// managerSwitchesAccount reports whether the sandbox package's droppriv
+// manager switches to a job's account. A variable so tests run as root can
+// stand in for a pelican-web that switches.
+var managerSwitchesAccount = func() bool { return droppriv.DefaultManager().Enabled() }
 
 // lookupAccountUID resolves an account with droppriv's lookup, the one the
 // sandbox package uses to switch to it.
