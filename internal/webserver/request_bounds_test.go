@@ -255,14 +255,17 @@ func TestUnixSocketDeadlineAfterPeerCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-readErr:
+	case err := <-readErr:
 		_ = c.Close()
 		_ = srv.Close()
+		if err == nil {
+			t.Fatal("reading a body cut off mid-way returned no error")
+		}
 	case <-time.After(20 * testProgress):
 		// Unblock the server before failing; srv.Close alone would wait.
 		_ = c.Close()
-		<-readErr
+		err := <-readErr
 		_ = srv.Close()
-		t.Fatalf("a peer that stopped mid-body on the Unix socket was not cut off after %v", 20*testProgress)
+		t.Fatalf("a peer that stopped mid-body on the Unix socket was not cut off after %v (read: %v)", 20*testProgress, err)
 	}
 }
