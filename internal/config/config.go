@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
+	"github.com/bbockelm/pelican-ap-manager/internal/hookapi"
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
 )
@@ -100,6 +101,9 @@ type Config struct {
 
 	// SandboxValidation configures the input checks on idle jobs.
 	SandboxValidation SandboxValidation
+
+	// ShadowHook configures the local API for the shadow prepare-job hook.
+	ShadowHook hookapi.Config
 
 	condorCfg *condorconfig.Config // Store for logging initialization
 }
@@ -384,6 +388,9 @@ func LoadFrom(condorCfg *condorconfig.Config) (*Config, error) {
 	cfg.StaticRules = rules
 
 	if cfg.SandboxValidation, err = loadSandboxValidation(condorCfg); err != nil {
+		return nil, err
+	}
+	if cfg.ShadowHook, err = loadShadowHook(condorCfg); err != nil {
 		return nil, err
 	}
 

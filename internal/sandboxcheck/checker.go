@@ -312,6 +312,7 @@ type Checker struct {
 	cfg        Config
 	limiter    *rate.Limiter
 	verdicts   map[JobID]JobVerdict
+	departed   map[JobID]departedVerdict // see LastIdleVerdict
 	byURL      map[string]URLState
 	held       map[JobID]string // job -> signature of the inputs it was held for
 	// seen holds, per job, the would-hold verdicts already counted and logged.
@@ -376,6 +377,7 @@ func (c *Checker) SetConfig(cfg Config) {
 	c.stats.Mode = cfg.Mode
 	if cfg.Mode == ModeOff {
 		c.verdicts = map[JobID]JobVerdict{}
+		c.departed = nil
 		c.byURL = map[string]URLState{}
 	}
 }
@@ -651,6 +653,7 @@ func (c *Checker) Cycle(ctx context.Context, jobs []Job) {
 	}
 
 	c.mu.Lock()
+	c.retainDeparted(verdicts, present, now)
 	c.verdicts = verdicts
 	c.byURL = byURL
 	c.stats.LastCycle = now

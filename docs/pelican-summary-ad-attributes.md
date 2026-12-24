@@ -183,3 +183,30 @@ One ad per schedd summarizing input validation.
 | `ValidationProbesTotal` | Integer | 1-byte origin reads since daemon start |
 | `ValidationRateLimitedTotal` | Integer | Checks deferred by the request rate since daemon start |
 | `ValidationTransientErrorsTotal` | Integer | Checks that ended in a transient failure since daemon start |
+
+# PelicanShadowHook ClassAd Attributes
+
+One ad per schedd counting the shadow hook API's work. Counters are since daemon start.
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `MyType` | String | Always `"PelicanShadowHook"` |
+| `Name` | String | `pelican-shadow-hook@<schedd>` |
+| `ScheddName` | String | Schedd the daemon manages |
+| `DaemonStartTime` | Integer | Unix time the daemon started |
+| `HookRequestRate` | Float | Configured outbound requests per second |
+| `HookTimeBudget` | Integer | Configured seconds per hook request |
+| `HookRequestsTotal` | Integer | Hook requests answered |
+| `HookDeniedTotal` | Integer | Requests refused: the caller's uid does not own the job |
+| `HookBudgetExpiredTotal` | Integer | Requests answered partially because the time budget ran out |
+| `HookCachesChosenTotal` | Integer | Caches placed in `PelicanPreferredCaches` |
+| `HookPinsCapturedTotal` | Integer | Cache TLS handshakes whose key pins were recorded |
+| `HookChecksumsObtainedTotal` | Integer | Origin checksums obtained |
+| `HookPrestagesStartedTotal` | Integer | Prestage requests sent to caches |
+| `HookPrestagesDoneTotal` | Integer | Prestage requests that ended in success |
+| `HookPrestagesSkippedTotal` | Integer | Prestages not sent: concurrency cap or rate limit |
+| `HookCacheMismatchesTotal` | Integer | Cache checksums that differed from the origin's |
+| `HookFailuresIssuedTotal` | Integer | Answers that set `HookStatusCode` |
+| `HookRateLimitedTotal` | Integer | Outbound requests not made because the rate limit would pass the deadline |
+| `HookOutboundRequestsTotal` | Integer | Outbound requests made |
+| `HookHintNotHonoredTotal` | Integer | Director answers that ignored the EP's location hint |

@@ -3,7 +3,8 @@
 # Two binaries: pelican-man (the polling/control daemon) and pelican-web (the
 # HTTP surface -- sandbox API plus the golang-htcondor REST API). They share the
 # module and most of their configuration; pelican-web exists so the serving work
-# can be run, restarted and sized independently of the control loop.
+# can be run, restarted and sized independently of the control loop. A third,
+# pelican-shadow-hook, is the condor_shadow prepare-job hook.
 #
 # `go build` is itself incremental (build cache), so the phony targets just
 # invoke it.
@@ -24,12 +25,12 @@ LDFLAGS := -X main.version=$(VERSION)
 GOENV := GOFLAGS= GOPRIVATE=github.com/bbockelm,github.com/PelicanPlatform
 GO    ?= go
 
-.PHONY: all build manager web build-condor version test test-integration vet fmt tidy clean \
+.PHONY: all build manager web hook build-condor version test test-integration vet fmt tidy clean \
         check-action-pins fetch-job-epochs
 
 all: build
 
-build: manager web ## Build both binaries into $(BIN_DIR)
+build: manager web hook ## Build the binaries into $(BIN_DIR)
 
 manager: ## Build the pelican-man polling/control daemon
 	$(GOENV) $(GO) build -ldflags '$(LDFLAGS)' -o $(BIN_DIR)/pelican-man ./cmd/pelican-man
@@ -37,9 +38,13 @@ manager: ## Build the pelican-man polling/control daemon
 web: ## Build the pelican-web HTTP daemon
 	$(GOENV) $(GO) build -ldflags '$(LDFLAGS)' -o $(BIN_DIR)/pelican-web ./cmd/pelican-web
 
-build-condor: ## Build both binaries with the `condor` build tag
+hook: ## Build the pelican-shadow-hook prepare-job hook
+	$(GOENV) $(GO) build -ldflags '$(LDFLAGS)' -o $(BIN_DIR)/pelican-shadow-hook ./cmd/pelican-shadow-hook
+
+build-condor: ## Build the binaries with the `condor` build tag
 	$(GOENV) $(GO) build -tags condor -ldflags '$(LDFLAGS)' -o $(BIN_DIR)/pelican-man ./cmd/pelican-man
 	$(GOENV) $(GO) build -tags condor -ldflags '$(LDFLAGS)' -o $(BIN_DIR)/pelican-web ./cmd/pelican-web
+	$(GOENV) $(GO) build -tags condor -ldflags '$(LDFLAGS)' -o $(BIN_DIR)/pelican-shadow-hook ./cmd/pelican-shadow-hook
 
 version: ## Print the version that would be stamped
 	@echo $(VERSION)
@@ -64,7 +69,7 @@ check-action-pins: ## Verify every GitHub Actions reference is pinned to a commi
 	./scripts/check-action-pins.sh
 
 clean: ## Remove built binaries
-	rm -rf $(BIN_DIR) pelican-man pelican-web
+	rm -rf $(BIN_DIR) pelican-man pelican-web pelican-shadow-hook
 
 fetch-job-epochs:
 	GOFLAGS= go run -tags condor ./tools/collect_job_epochs \
