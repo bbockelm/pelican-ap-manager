@@ -145,10 +145,9 @@ PELICAN_MANAGER_RULE_DB_ADDRESS = auto
 PELICAN_MANAGER_RATE_RULES          = ligo_ucsd
 PELICAN_MANAGER_RATE_RULE_LIGO_UCSD = user=ligo site=UCSD rate=20 window=60s note="ticket 4471"
 
-# Which machine attribute names the execution site in YOUR pool. This is the
-# default, and it is here anyway because it is the setting most likely to be
-# wrong for a given pool -- and a site= selector naming the wrong attribute
-# matches nothing and says nothing about it. Check it (step 4).
+# The job-ad attribute naming the execution site (the default). History reads
+# it from job ads; site= limits test the machine attribute it copies,
+# GLIDEIN_ResourceName. Check it (step 4).
 PELICAN_MANAGER_SITE_ATTRIBUTE = MachineAttrGLIDEIN_ResourceName0
 
 # ---------------------------------------------------------------------------
@@ -199,16 +198,25 @@ them to their own values only makes the file longer.
 
 ## 4. Find your site attribute
 
-Getting this wrong is the most common way to end up with rules that silently
-never match:
+`PELICAN_MANAGER_SITE_ATTRIBUTE` names the site in the **job** ad, as the
+schedd copies it from the machine: machine attribute `X` becomes `MachineAttrX0`
+when `X` is in `SYSTEM_JOB_MACHINE_ATTRS`. History is read from that name;
+`site=` limits test `X` on the matched machine ad.
+
+Check both halves:
 
 ```bash
-condor_status -l | grep -i site
+# The machine attribute, and the sites it takes.
+condor_status -af GLIDEIN_ResourceName | sort | uniq -c
+
+# The schedd copies it into jobs.
+condor_config_val SYSTEM_JOB_MACHINE_ATTRS
 ```
 
-Pick the attribute that actually carries the site name and set
-`PELICAN_MANAGER_SITE_ATTRIBUTE` to it. Common values are
-`MachineAttrGLIDEIN_ResourceName0` and `MachineAttrGLIDEIN_Site0`.
+Set `PELICAN_MANAGER_SITE_ATTRIBUTE = MachineAttr<X>0` for the `X` you found.
+Common values are `MachineAttrGLIDEIN_ResourceName0` and
+`MachineAttrGLIDEIN_Site0`. Once running, `pelican-man -rules` names the machine
+attribute and warns about any `site=` rule no machine ad matches.
 
 ---
 
@@ -283,7 +291,7 @@ reading history from htcondordb auto (jobs: history, transfers: epoch_history)
 rate rule store: htcondordb <...> table pelican_rate_rules
 loading state from htcondordb <...> table pelican_manager_state
 initialized limit manager for schedd <name>
-renewing schedd limit leases every 20s
+schedd limit lease 5m0s, renewed after 3m20s (checked every 25s)
 ```
 
 If instead you see *"history mirror unavailable"*, it fell back to the schedd —
@@ -382,16 +390,17 @@ the controller has classified.
 
 ## 9. Backing out
 
-Rate limits are **leases**, renewed every ~20 seconds and expiring within a
-minute. So the fastest way to lift everything the manager installed is to stop
-the manager:
+Rate limits are **leases**. The fastest way to lift everything the manager
+installed is to stop the manager:
 
 ```bash
 sudo condor_off -daemon PELICAN_MANAGER
 ```
 
-Within about a minute the schedd stops applying its limits. Nothing is left
-behind that needs cleaning up — that is what the lease is for.
+On shutdown it rewrites its limits with a one-second lease, so the schedd stops
+applying them at once. A manager that is killed instead leaves them until their
+lease (`STARTUP_LIMIT_MAX_EXPIRATION`) runs out. Nothing is left behind that
+needs cleaning up.
 
 To go back to publishing without enforcing, set
 `PELICAN_MANAGER_ENFORCEMENT_MODE = observing` and reconfigure; the dynamic

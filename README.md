@@ -102,7 +102,8 @@ PELICAN_MANAGER_RATE_RULES          = ligo_ucsd, psu_all
 PELICAN_MANAGER_RATE_RULE_LIGO_UCSD = user=ligo site=UCSD rate=20 window=60s
 PELICAN_MANAGER_RATE_RULE_PSU_ALL   = site=PSU-LIGO rate=5 window=2m note="incident 4471"
 
-# Which machine attribute names the execution site in your pool.
+# The job-ad attribute naming the execution site (the schedd's copy of the
+# machine's GLIDEIN_ResourceName). site= limits test the machine attribute.
 PELICAN_MANAGER_SITE_ATTRIBUTE = MachineAttrGLIDEIN_ResourceName0
 ```
 
@@ -132,11 +133,19 @@ $ pelican-man -limits
 Startup limits in schedd submit-1@ap.example.org:
 
 NAME                       RATE     ALLOWED  SKIPPED  LAST HIT   EXPRESSION
-pelican_static_ligo_ucsd   20/1m0s  431      12       3m14s ago  ((MY.Owner =?= "ligo") && (TARGET.MachineAttrGLIDE…
-pelican_static_psu_all     5/2m0s   88       0        never      (TARGET.MachineAttrGLIDEIN_ResourceName0 =?= "PSU-…
+pelican_static_ligo_ucsd   20/1m0s  431      12       3m14s ago  (MY.Owner =?= "ligo" && TARGET.GLIDEIN_ResourceName =?= "…
+pelican_static_psu_all     5/2m0s   88       0        never      (TARGET.GLIDEIN_ResourceName =?= "PSU-LIGO")
 
 SKIPPED counts jobs this limit held back. LAST HIT is when it last did so.
+
+Expressions, as the schedd evaluates them (MY is the job, TARGET the matched machine):
+  pelican_static_ligo_ucsd
+    (MY.Owner =?= "ligo" && TARGET.GLIDEIN_ResourceName =?= "UCSD")
+  pelican_static_psu_all
+    (TARGET.GLIDEIN_ResourceName =?= "PSU-LIGO")
 ```
+
+An `ALLOWED` count that stays at 0 while matching jobs run means the expression matches nothing.
 
 You should see one limit per static rule. If you see limits named `pelican_dynamic_*`, you are in `enforcing` mode, not `observing`.
 
@@ -178,8 +187,8 @@ One macro per rule rather than one macro holding all of them, so a rule can be d
 | Key | Meaning |
 |---|---|
 | `user=<owner>` | Job owner. `*` or omitted matches any. |
-| `site=<site>` | Execution site, matched against `PELICAN_MANAGER_SITE_ATTRIBUTE`. `*` or omitted matches any. |
-| `sources=<a,b>` | Only jobs whose `PelicanInputPrefixes` names one of these origins. |
+| `site=<site>` | Execution site: the matched machine's attribute derived from `PELICAN_MANAGER_SITE_ATTRIBUTE` (see [Site attribute](#site-attribute)). `*` or omitted matches any. |
+| `sources=<a,b>` | Only jobs with a `transfer_input_files` URL under one of these prefixes (see below). |
 | `rate=<n>` | Jobs allowed per window. **`rate=0` counts matching starts without blocking any** — useful for sizing a limit before committing to a number. |
 | `window=<dur>` | Rate window; default `60s`, which matches the negotiation cadence. |
 | `expires=<dur>` | Retire the rule this long from now. Default: never. |
@@ -189,7 +198,19 @@ One macro per rule rather than one macro holding all of them, so a rule can be d
 
 Values with spaces must be quoted: `note="incident 4471"`.
 
+A `sources=` prefix matches at a path-component boundary: `osdf:///ospool/ligo` matches `osdf:///ospool/ligo/run1/x.dat`, not `osdf:///ospool/ligo2/x.dat`. The OSDF spellings `osdf:///ns`, `osdf://ns`, `stash:///ns`, `pelican://osg-htc.org[:443]/ns` and a bare `/ns` are equivalent, as prefix and as job input. Other URLs match on scheme, host and path. Scheme and host are case-insensitive; the path is not. As HTCondor does, a credential-scoped input (`name+osdf://`, `name.osdf://`, `name-osdf://`) counts as its final scheme. `?` and `#` end a path component, and repeated slashes and `/./` are ignored. A prefix may not contain whitespace, `,`, `"`, `\`, `^`, `[` or `]`.
+
+`sources=` reads `TransferInput`; URLs that `PROTECTED_URL_TRANSFER_MAPFILE` moves into `TransferInputFilesFrom_*` are not seen.
+
 **A malformed rule stops the daemon.** That is deliberate: an admin who believes a limit is in force when a typo silently dropped it is worse off than one whose daemon refuses to start. Check the log if `pelican-man` will not come up.
+
+### Site attribute
+
+`PELICAN_MANAGER_SITE_ATTRIBUTE` names the job-ad attribute that records the execution site, which is what job and transfer history carry. The schedd copies machine attribute `X` into the job as `MachineAttrX0` when `X` is listed in `SYSTEM_JOB_MACHINE_ATTRS`.
+
+A `site=` limit is evaluated against the matched machine ad, so it tests `X` itself: `MachineAttrGLIDEIN_ResourceName0` becomes `TARGET.GLIDEIN_ResourceName`, as do `MATCH_EXP_JOB_GLIDEIN_ResourceName` and `MATCH_GLIDEIN_ResourceName`. Any other name is used unchanged for both. The site value is compared case-insensitively; a machine without the attribute does not match.
+
+The daemon logs the machine attribute at startup. Every 10 minutes, and whenever the rule set changes, it asks the collector whether some machine ad carries each static rule's site; a rule with none gets a `StaticLimitWarning`.
 
 ### Examples
 
@@ -203,8 +224,8 @@ site=PSU-LIGO rate=5 window=2m expires=48h note="ticket 4471"
 # One user everywhere.
 user=cms rate=100 window=60s
 
-# Only jobs pulling from a specific origin.
-user=ligo sources=osdf://ospool/ligo rate=10
+# Only jobs reading inputs from one OSDF namespace.
+user=ligo sources=osdf:///ospool/ligo rate=10
 
 # Count without throttling, to size a future limit.
 site=UNL rate=0 note="measuring before we pick a number"
@@ -219,21 +240,27 @@ user=* rate=500 window=60s
 
 ### Limits are leases, not settings
 
-A rule you declare is permanent; the schedd limit derived from it is not. Every limit `pelican-man` installs carries a short lease — 60 seconds by default — and the daemon renews it on every poll cycle.
+A rule you declare is permanent; the schedd limit derived from it is not. Every limit `pelican-man` installs requests a lease equal to the schedd's `STARTUP_LIMIT_MAX_EXPIRATION` (5 minutes by default), read from the local HTCondor configuration (`SCHEDD.STARTUP_LIMIT_MAX_EXPIRATION` first; expressions such as `6*3600` are evaluated). It is renewed at two thirds of the lease the schedd actually grants, which `pelican-man` reads back after each write. If the schedd grants less than requested, a warning is logged once and shown by `pelican-man -limits` and `-rules`. A limit is rewritten only for a renewal or a change to its rule; reconciling an unchanged rule does not touch the schedd.
 
-That is deliberate. These limits exist only because `pelican-man` decided they should, and it is the only thing that can decide they should not. If it dies, a lease means whatever it was throttling returns to full rate within about a minute, rather than staying throttled until somebody notices an unexplained limit in the schedd.
+That is deliberate. These limits exist only because `pelican-man` decided they should, and it is the only thing that can decide they should not. On a clean shutdown it releases its limits; if it dies, they lapse within one lease rather than staying until somebody notices an unexplained limit in the schedd.
 
-This pairs with `DC_DAEMON_LIST`. A daemon that *hangs* rather than crashes stops sending `DC_CHILDALIVE`, so `condor_master` kills it — and a killed daemon stops renewing, so its limits lapse on schedule. Without that supervision a wedged daemon would sit there indefinitely; with it, the two mechanisms together bound how long a stuck manager can keep throttling an access point.
+This pairs with `DC_DAEMON_LIST`. A daemon that *hangs* rather than crashes stops sending `DC_CHILDALIVE`, so `condor_master` kills it — and a killed daemon stops renewing, so its limits lapse on schedule.
+
+Schedds that refill a limit's token bucket on renewal over-admit by up to `rate` jobs per renewal. The shipped configuration makes that rare:
 
 ```
-PELICAN_MANAGER_LIMIT_LEASE = 60s
+SCHEDD.STARTUP_LIMIT_MAX_EXPIRATION = 21600   # 6h lease, renewed every 4h
 ```
 
-Renewal runs on its own timer, at a third of the lease, so two consecutive failures — a schedd restart, a dropped connection — still leave a third of the lease to recover in. It is deliberately independent of the poll and advertise intervals: whatever you set those to, a healthy daemon's limits do not lapse.
+A crashed `pelican-man` then leaves its limits in force for up to that long.
 
-One constraint: the schedd clamps any requested lease to `STARTUP_LIMIT_MAX_EXPIRATION` (5 minutes by default) and does so silently, so raising this above that gets you the schedd's maximum rather than what you asked for. The daemon reads that knob at startup and warns if the two disagree.
+A limit whose rule is removed, or a dynamic rule withheld by observing mode, is released in the next cycle. A dynamic rule whose pair leaves RED is kept until its limit has held back no job for 10 minutes, then deleted from the store. After a restart, `pelican-man` keeps only unexpired limits that match a current rule; it releases any other limit carrying its tag.
 
-A lapsed limit is not fatal — the next cycle reinstalls it — but the gap is real, and nothing reports it, which is why the renewal interval is derived from the lease rather than configured separately.
+`PELICAN_MANAGER_LIMIT_LEASE` shortens the lease; a value above `STARTUP_LIMIT_MAX_EXPIRATION` is capped to it, with a warning.
+
+### When the schedd refuses a limit
+
+`CREATE_STARTUP_LIMIT` needs `ADMINISTRATOR` authorization on the schedd, and an older schedd lacks the command. A limit the schedd refuses is logged at error level once per distinct reason, published as `StaticLimitActive = false` with the reason in `StaticLimitError`, and shown as `FAILED` by `pelican-man -rules`.
 
 ### Where rules live
 
@@ -352,7 +379,7 @@ All settings come from HTCondor configuration macros, resolved the same way `con
 | `PELICAN_MANAGER_RULE_STORE_PATH` | `$(SPOOL)/pelican_rate_rules.json` | JSON rule store. |
 | `PELICAN_MANAGER_RULE_DB_ADDRESS` | — | htcondordb address (`auto`, an address-file path, or `host:port`); overrides the JSON store. |
 | `PELICAN_MANAGER_RULE_DB_TABLE` | `pelican_rate_rules` | Table name in htcondordb. |
-| `PELICAN_MANAGER_LIMIT_LEASE` | `60s` | How long an installed limit survives without renewal. Must exceed the poll interval; capped by the schedd's `STARTUP_LIMIT_MAX_EXPIRATION`. |
+| `PELICAN_MANAGER_LIMIT_LEASE` | `STARTUP_LIMIT_MAX_EXPIRATION` | How long an installed limit survives without renewal; renewed at two thirds of it. Capped by the schedd's `STARTUP_LIMIT_MAX_EXPIRATION`. |
 
 ### Polling and aggregation
 
@@ -370,7 +397,7 @@ All settings come from HTCondor configuration macros, resolved the same way `con
 |---|---|---|
 | `PELICAN_MANAGER_COLLECTOR_HOST` | `COLLECTOR_HOST`, else `localhost:9618` | Collector to advertise to and to locate the schedd through. |
 | `PELICAN_MANAGER_SCHEDD_NAME` | `SCHEDD_NAME` | Which schedd to manage. The bare name is fine — the schedd advertises it as `<name>@<fullhostname>` and both forms match. Empty means "the only schedd in the pool". |
-| `PELICAN_MANAGER_SITE_ATTRIBUTE` | `MachineAttrGLIDEIN_ResourceName0` | Machine attribute naming the execution site. **Set this to whatever your pool actually uses**, or `site=` selectors will never match. |
+| `PELICAN_MANAGER_SITE_ATTRIBUTE` | `MachineAttrGLIDEIN_ResourceName0` | Job-ad attribute naming the execution site, read from job and transfer history. `site=` limits test the machine attribute derived from it; see [Site attribute](#site-attribute). |
 | `PELICAN_MANAGER_EPOCH_DB_ADDRESS` | `PELICAN_MANAGER_RULE_DB_ADDRESS` | Read history from an htcondordb mirror instead of the schedd. `auto` for a local htcondordb, an address-file path, or `host:port` for a remote one. Falls back to the schedd on any error. |
 | `PELICAN_MANAGER_EPOCH_DB_JOB_TABLE` | `history` | Archive table `scheddsync` mirrors the schedd's `HISTORY` file to. |
 | `PELICAN_MANAGER_EPOCH_DB_TRANSFER_TABLE` | `epoch_history` | Archive table `scheddsync` mirrors `JOB_EPOCH_HISTORY` to; the transfer records are here. |
@@ -445,7 +472,7 @@ Attribute references: [summary ads](docs/pelican-summary-ad-attributes.md), [lim
 Check `PelicanManagerLog` for `limit manager init error`. The manager locates the schedd through `PELICAN_MANAGER_COLLECTOR_HOST`; if the collector is unreachable or the schedd name matches nothing, rate limiting is disabled and the daemon otherwise runs normally. `PELICAN_MANAGER_SCHEDD_NAME` may be set to a name no schedd advertises.
 
 **A `site=` rule never matches.**
-`PELICAN_MANAGER_SITE_ATTRIBUTE` almost certainly does not name the attribute your pool uses. Check a real machine ad: `condor_status -l | grep -i site`.
+`pelican-man -rules` prints the machine attribute `site=` tests and warns when no machine ad in the collector defines it or carries the rule's site; the same warning is `StaticLimitWarning` on the rule's `PelicanLimit` ad and an error in `PelicanManagerLog`. Dynamic limits test the same attribute; when no machine ad defines it, the pair ads carry `SiteAttributeWarning`. Check a real machine ad: `condor_status -af GLIDEIN_ResourceName | sort | uniq -c`.
 
 **`pelican-man` will not start.**
 A malformed rate rule is fatal by design. The log names the offending macro and what it could not parse.
@@ -460,7 +487,7 @@ Check `DC_DAEMON_LIST` includes it, and read the daemon's own account of how it 
 `pelican-web` must be in `DAEMON_LIST` and `DC_DAEMON_LIST`; `pelican-man` serves no HTTP. Check `PelicanWebLog` and that `PELICAN_REGISTRATION_SOCKET` is on a short path — a Unix socket path is capped at ~104 bytes.
 
 **Limits appear and disappear.**
-The lease is not being renewed. Renewal runs on its own timer at a third of `PELICAN_MANAGER_LIMIT_LEASE`, independent of the poll and advertise intervals, so on a healthy daemon this should not happen — look for what is stopping the renewal from reaching the schedd (`limit lease renewal error` in the log), or for `condor_master` killing and restarting the daemon. A limit that lapses is reinstalled on the next cycle, so the symptom is intermittent enforcement rather than none.
+The lease is not being renewed. Renewal runs on its own timer at two thirds of the lease, independent of the poll and advertise intervals, so on a healthy daemon this should not happen — look for `refused the update of limit` in the log, or for `condor_master` killing and restarting the daemon. A limit that lapses is reinstalled on the next cycle, so the symptom is intermittent enforcement rather than none.
 
 **Limits exist but nothing is throttled.**
 A rule with `rate=0` counts without blocking, by design — `pelican-man -limits` shows those as `monitor only`. Otherwise check the `SKIPPED` column: if it is 0 and `LAST HIT` is `never`, the rule's expression is not matching the jobs you expect. The expression is printed alongside it.

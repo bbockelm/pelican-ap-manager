@@ -83,3 +83,11 @@ type CondorClient interface {
 	// specified in client configuration", which silently disables rate limiting.
 	LocateSchedd(ctx context.Context) (*htcondor.Schedd, error)
 }
+
+// StartdProber is implemented by clients that can query the collector's startd
+// ads. It is optional: a client without collector access does not implement it,
+// and callers treat its absence as "cannot check".
+type StartdProber interface {
+	// AnyStartdAd reports whether at least one startd ad satisfies constraint.
+	AnyStartdAd(ctx context.Context, constraint string) (bool, error)
+}

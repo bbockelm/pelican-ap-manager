@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PelicanPlatform/classad/classad"
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
 )
@@ -44,10 +45,9 @@ type Config struct {
 	RuleStorePath string
 
 	// LimitLease is how long a schedd startup limit installed by this daemon
-	// survives without renewal. It is deliberately short: the limits exist only
-	// while this daemon does, so if it dies whatever it was throttling should
-	// return to full rate within about a lease rather than staying throttled.
-	// The daemon renews every poll cycle.
+	// survives without renewal: the schedd's STARTUP_LIMIT_MAX_EXPIRATION,
+	// capped by PELICAN_MANAGER_LIMIT_LEASE when that is set. The daemon
+	// renews a limit at two thirds of it.
 	LimitLease time.Duration
 
 	// LimitLeaseWarning is set when the configured lease cannot be honored
@@ -107,11 +107,9 @@ const (
 	defaultEpochLookback     = 24 * time.Hour
 	defaultStatsWindow       = 1 * time.Hour
 	defaultDirectorCacheTTL  = 15 * time.Minute
-	defaultLimitLease        = 60 * time.Second
 
 	// defaultScheddLimitMaxExpiration mirrors the schedd's built-in default for
-	// STARTUP_LIMIT_MAX_EXPIRATION, so an unset knob still yields the right
-	// warning.
+	// STARTUP_LIMIT_MAX_EXPIRATION, which is the lease when the knob is unset.
 	defaultScheddLimitMaxExpiration = 300 * time.Second
 	defaultCollectorHost            = "localhost:9618"
 	defaultScheddName               = ""
@@ -149,8 +147,8 @@ const (
 	macroRuleDBAddress           = "PELICAN_MANAGER_RULE_DB_ADDRESS"
 	macroRuleDBTable             = "PELICAN_MANAGER_RULE_DB_TABLE"
 	// macroScheddLimitMaxExpiration is the schedd's own ceiling on a startup
-	// limit's lease. Not one of ours -- read only to warn about a lease the
-	// schedd would silently clamp.
+	// limit's lease. Not one of ours; the daemon runs on the schedd's host, so
+	// it reads the same value and uses it as the lease.
 	macroScheddLimitMaxExpiration = "STARTUP_LIMIT_MAX_EXPIRATION"
 
 	macroEpochDBWatch         = "PELICAN_MANAGER_EPOCH_DB_WATCH"
@@ -221,7 +219,7 @@ func LoadFrom(condorCfg *condorconfig.Config) (*Config, error) {
 		LogPath:           logDir,
 		AddressFilePath:   "", // Will be set based on LOG directory
 		EnforcementMode:   defaultEnforcementMode,
-		LimitLease:        defaultLimitLease,
+		LimitLease:        defaultScheddLimitMaxExpiration,
 		RuleStorePath:     fmt.Sprintf("%s/pelican_rate_rules.json", spoolDir),
 		condorCfg:         condorCfg,
 	}
@@ -357,25 +355,23 @@ func LoadFrom(condorCfg *condorconfig.Config) (*Config, error) {
 		cfg.DBMaxLagBytes = n
 	}
 
+	// The lease is the longest the schedd will grant, so renewals -- each of
+	// which may refill the limit's token bucket in the schedd -- are as rare as
+	// possible. PELICAN_MANAGER_LIMIT_LEASE, when set, only shortens it; a
+	// longer value is clamped by the schedd, so it is clamped here and
+	// reported.
+	maxExp, maxExpWarning := scheddMaxExpiration(condorCfg)
+	cfg.LimitLease = maxExp
+	cfg.LimitLeaseWarning = maxExpWarning
 	if d, err := parseDurationMacro(condorCfg, macroLimitLease); err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", macroLimitLease, err)
 	} else if d > 0 {
-		cfg.LimitLease = d
-	}
-
-	// The schedd silently clamps any lease longer than its own
-	// STARTUP_LIMIT_MAX_EXPIRATION, so a site that raises the lease without
-	// raising that knob gets the schedd's maximum instead of what it asked for
-	// -- a wrong value rather than an error, which is exactly the kind of thing
-	// nobody notices. That knob is a schedd setting, so it is readable here.
-	//
-	// This is a misconfiguration rather than a fatal error -- the daemon still
-	// observes, advertises, and enforces correctly, just on a different lease --
-	// so it is reported and left to the operator.
-	if maxExp := scheddMaxExpiration(condorCfg); maxExp > 0 && cfg.LimitLease > maxExp {
-		cfg.LimitLeaseWarning = fmt.Sprintf(
-			"%s (%s) exceeds the schedd's %s (%s); the schedd will clamp it and limits will hold a %s lease",
-			macroLimitLease, cfg.LimitLease, macroScheddLimitMaxExpiration, maxExp, maxExp)
+		cfg.LimitLease = min(d, maxExp)
+		if d > maxExp {
+			cfg.LimitLeaseWarning = fmt.Sprintf(
+				"%s (%s) exceeds the schedd's %s (%s); using %s",
+				macroLimitLease, d, macroScheddLimitMaxExpiration, maxExp, maxExp)
+		}
 	}
 
 	rules, err := loadStaticRules(condorCfg)
@@ -578,22 +574,56 @@ func readCollectorAddressFile(logDir string) string {
 	return ""
 }
 
-// scheddMaxExpiration reads the schedd's ceiling on a startup limit's lease.
+// scheddMaxExpiration reads the schedd's ceiling on a startup limit's lease,
+// as the schedd would: SCHEDD.STARTUP_LIMIT_MAX_EXPIRATION before the bare
+// name, and the value evaluated as a ClassAd expression (param_integer), so
+// 6*3600 is 21600. Unset means the schedd's built-in default, which is why
+// this returns the default rather than zero: an unset knob still clamps. A
+// value that does not evaluate to a positive number also yields the default,
+// with a warning.
 //
-// It is a plain integer count of seconds, unlike this daemon's own duration
-// macros, because it is HTCondor's setting and follows HTCondor's convention.
-// Unset means the schedd's built-in default, which is why this returns the
-// default rather than zero: an unset knob still clamps.
-func scheddMaxExpiration(cfg *condorconfig.Config) time.Duration {
-	v, ok := cfg.Get(macroScheddLimitMaxExpiration)
+// This is this host's configuration. The schedd may see a different value
+// (not reconfigured yet, a local name prefix); the limit manager schedules
+// renewals from the expiry the schedd actually grants, so a wrong value here
+// costs extra renewals, not lapsed limits.
+func scheddMaxExpiration(cfg *condorconfig.Config) (time.Duration, string) {
+	name := "SCHEDD." + macroScheddLimitMaxExpiration
+	v, ok := cfg.Get(name)
 	if !ok || strings.TrimSpace(v) == "" {
-		return defaultScheddLimitMaxExpiration
+		name = macroScheddLimitMaxExpiration
+		v, ok = cfg.Get(name)
 	}
-	secs, err := strconv.Atoi(strings.TrimSpace(v))
+	v = strings.TrimSpace(v)
+	if !ok || v == "" {
+		return defaultScheddLimitMaxExpiration, ""
+	}
+	secs, err := evalParamInteger(v)
 	if err != nil || secs <= 0 {
-		// A value we cannot read is the schedd's problem to complain about; from
-		// here the safe assumption is that its default applies.
-		return defaultScheddLimitMaxExpiration
+		return defaultScheddLimitMaxExpiration, fmt.Sprintf(
+			"cannot read %s = %q as a positive number of seconds; assuming the schedd default %s",
+			name, v, defaultScheddLimitMaxExpiration)
 	}
-	return time.Duration(secs) * time.Second
+	return time.Duration(secs) * time.Second, ""
+}
+
+// evalParamInteger evaluates a configuration value the way param_integer
+// does: an integer literal, or a ClassAd expression yielding a number (a real
+// is truncated).
+func evalParamInteger(v string) (int64, error) {
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		return n, nil
+	}
+	expr, err := classad.ParseExpr(v)
+	if err != nil {
+		return 0, err
+	}
+	val := expr.Eval(classad.New())
+	switch {
+	case val.IsInteger():
+		return val.IntValue()
+	case val.IsReal():
+		f, err := val.RealValue()
+		return int64(f), err
+	}
+	return 0, fmt.Errorf("%q is not a number", v)
 }

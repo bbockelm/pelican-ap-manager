@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,20 +22,22 @@ const (
 	defaultLimitInterval = 60 * time.Second
 
 	// defaultLimitLease is how long a limit the daemon installs stays alive
-	// without being renewed.
+	// without being renewed, when nothing configures it: the schedd's default
+	// STARTUP_LIMIT_MAX_EXPIRATION. The configured lease is that knob's value
+	// (see config.LimitLease).
 	//
-	// The point of a short lease is that this daemon is the only thing keeping
-	// its limits in force: if it crashes, whatever it was throttling must go
-	// back to running at full rate within about a minute rather than staying
-	// throttled until someone notices. The daemon renews at a third of this
-	// interval, so the lease only ever runs out when the daemon is gone.
-	//
-	// The schedd caps this at STARTUP_LIMIT_MAX_EXPIRATION (5 minutes by
-	// default) and silently clamps anything larger, so asking for more than
-	// that achieves nothing without also raising the schedd's knob.
-	defaultLimitLease = 60 * time.Second
+	// The lease is as long as the schedd allows because every renewal is a
+	// CREATE_STARTUP_LIMIT, and a schedd that refills the limit's token bucket
+	// on update admits up to a further rate's worth of jobs per renewal. The
+	// cost is that a crashed daemon leaves its limits in force for up to one
+	// lease.
+	defaultLimitLease = 5 * time.Minute
 
-	// limitExpirationInactivity is how long a limit can go without being hit before removal
+	// minRenewalTick bounds how often the renewal timer checks for due leases.
+	minRenewalTick = 200 * time.Millisecond
+
+	// limitExpirationInactivity is how long a dynamic rule outlives its pair
+	// leaving RED while its limit holds back no job (Service.retireDynamicRules).
 	limitExpirationInactivity = 600 * time.Second
 
 	// ewmaAlpha is the smoothing factor for EWMA calculation (window ~= 2/(alpha+1) intervals)
@@ -80,6 +83,20 @@ type limitManager struct {
 
 	daemonName    string
 	siteAttribute string
+
+	// failures holds, by limit name, rules whose limit could not be installed.
+	// A rule leaves it once its limit is installed or the rule is dropped.
+	failures map[string]limitFailure
+
+	// disabledReason is why the schedd's limits cannot be read, while
+	// cfg.enabled is false.
+	disabledReason string
+
+	// shortGrant is the warning for a schedd granting shorter leases than
+	// requested, and grantedLease the shortest such grant; empty and zero
+	// otherwise.
+	shortGrant   string
+	grantedLease time.Duration
 }
 
 type limitConfig struct {
@@ -108,6 +125,43 @@ type limitState struct {
 	// installed anything.
 	jobsAllowed    int64
 	matchesIgnored int64
+
+	// expression is the limit's match expression as the schedd reports it
+	// (JOB and MACHINE rewritten to MY and TARGET); until the first query, the
+	// expression this daemon sent.
+	expression string
+
+	// pending is the latest rule reconcile asked for while the installed limit
+	// was close enough to it not to be rewritten; the next renewal installs it.
+	pending *ratelimit.Rule
+
+	// pushErr is why the last create-or-renew of this limit failed, empty once
+	// one succeeds.
+	pushErr string
+
+	// grantedExpiry is when the schedd says the limit expires, learned by
+	// querying it after each write and on every reconcile; zero until known.
+	// The schedd may grant less than requestedLease (its own
+	// STARTUP_LIMIT_MAX_EXPIRATION), so renewal is scheduled from this too.
+	grantedExpiry time.Time
+
+	// requestedLease is the lease asked for in the last write; zero for an
+	// adopted limit not yet rewritten.
+	requestedLease time.Duration
+
+	// leaseWarning is set when the schedd granted less than requestedLease.
+	leaseWarning string
+
+	// wanted is set once reconcile has matched the limit to a wanted rule.
+	// Only wanted limits are renewed; an adopted limit is not wanted until
+	// the first reconcile after a restart says so.
+	wanted bool
+}
+
+// limitFailure records a rule whose limit the schedd has not accepted.
+type limitFailure struct {
+	rule   ratelimit.Rule
+	reason string
 }
 
 // newLimitManager creates a limit manager for the schedd
@@ -127,21 +181,35 @@ func newLimitManager(schedd scheddLimits, daemonName string, siteAttribute strin
 		},
 	}
 
-	// Test if schedd supports rate limits and re-adopt existing limits
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if err := m.adopt(ctx); err != nil {
+		m.disable(err)
+	}
+	return m
+}
 
-	// Query for limits with our daemon's tag to re-adopt them
-	limits, err := schedd.QueryStartupLimits(ctx, "", m.daemonName)
+// disable records that the schedd's limits cannot be read. Logged at error
+// level when the reason changes; reconcile retries every cycle.
+func (m *limitManager) disable(err error) {
+	// Not necessarily a schedd too old for startup limits: an unreachable
+	// schedd, or one this daemon cannot authenticate to, lands here too. Say
+	// which schedd, and do not assert the cause.
+	reason := fmt.Sprintf("cannot read startup limits from schedd %s: %s", m.schedd.Name(), shortReason(err))
+	if reason != m.disabledReason {
+		m.logger.Errorf(htcondorlogging.DestinationGeneral,
+			"%s; no limits are installed (schedd too old, unreachable, or not authorized)", reason)
+	}
+	m.cfg.enabled = false
+	m.disabledReason = reason
+}
+
+// adopt queries the schedd for the limits carrying this daemon's tag and
+// tracks them. An error means the schedd's limits cannot be read at all.
+func (m *limitManager) adopt(ctx context.Context) error {
+	limits, err := m.schedd.QueryStartupLimits(ctx, "", m.daemonName)
 	if err != nil {
-		// Not necessarily a schedd too old for startup limits: an unreachable
-		// schedd, or one this daemon cannot authenticate to, lands here too. Say
-		// which schedd, and do not assert the cause.
-		logger.Infof(htcondorlogging.DestinationGeneral,
-			"cannot read startup limits from schedd %s; rate limiting disabled (schedd too old, unreachable, or not authorized): %v",
-			schedd.Name(), err)
-		m.cfg.enabled = false
-		return m
+		return err
 	}
 
 	// Re-adopt limits this daemon (or a previous incarnation of it) installed.
@@ -150,7 +218,28 @@ func newLimitManager(schedd scheddLimits, daemonName string, siteAttribute strin
 	// adopted, since reconcile rewrites it from the rule anyway.
 	for _, limitInfo := range limits {
 		if limitInfo.Name == "" {
-			logger.Infof(htcondorlogging.DestinationGeneral, "skipping unnamed limit %s during re-adoption", limitInfo.UUID)
+			m.logger.Infof(htcondorlogging.DestinationGeneral, "skipping unnamed limit %s during re-adoption", limitInfo.UUID)
+			continue
+		}
+		if _, known := m.activeLimits[limitInfo.Name]; known {
+			continue
+		}
+		// The schedd reaps expired limits only periodically and lists them
+		// until then, including ones released by a previous shutdown.
+		if limitInfo.ExpiresAt > 0 && limitInfo.ExpiresAt <= time.Now().Unix() {
+			continue
+		}
+		origin, ok := limitOrigin(limitInfo.Name)
+		if !ok {
+			m.logger.Infof(htcondorlogging.DestinationGeneral,
+				"limit %s (%s) carries this daemon's tag but no rule name; releasing it", limitInfo.UUID, limitInfo.Name)
+			if err := m.shortenLease(ctx, limitInfo.Name, &limitState{
+				uuid: limitInfo.UUID, rateCount: limitInfo.RateCount,
+				rateWindow: time.Duration(limitInfo.RateWindow) * time.Second,
+				rule:       ratelimit.Rule{Expression: limitInfo.Expression},
+			}); err != nil {
+				m.logger.Errorf(htcondorlogging.DestinationGeneral, "could not release limit %s: %v", limitInfo.UUID, err)
+			}
 			continue
 		}
 
@@ -164,29 +253,43 @@ func newLimitManager(schedd scheddLimits, daemonName string, siteAttribute strin
 			window = m.cfg.interval
 		}
 
-		m.activeLimits[limitInfo.Name] = &limitState{
+		state := &limitState{
 			uuid:        limitInfo.UUID,
-			rule:        ratelimit.Rule{Name: limitInfo.Name, Expression: limitInfo.Expression, RateCount: limitInfo.RateCount, RateWindow: window},
+			rule:        ratelimit.Rule{Name: limitInfo.Name, Origin: origin, Expression: limitInfo.Expression, RateCount: limitInfo.RateCount, RateWindow: window},
 			lastHit:     lastHit,
 			lastUpdated: time.Now(),
 			rateCount:   limitInfo.RateCount,
 			rateWindow:  window,
+			expression:  limitInfo.Expression,
 		}
+		if limitInfo.ExpiresAt > 0 {
+			state.grantedExpiry = time.Unix(limitInfo.ExpiresAt, 0)
+		}
+		m.activeLimits[limitInfo.Name] = state
 
-		if user, site, ok := parseLimitExpression(limitInfo.Expression, siteAttribute); ok {
-			logger.Infof(htcondorlogging.DestinationGeneral, "re-adopted limit %s (%s) for user=%s site=%s: %d jobs/%ds",
+		if user, site, ok := parseLimitExpression(limitInfo.Expression, m.siteAttribute); ok {
+			m.logger.Infof(htcondorlogging.DestinationGeneral, "re-adopted limit %s (%s) for user=%s site=%s: %d jobs/%ds",
 				limitInfo.UUID, limitInfo.Name, user, site, limitInfo.RateCount, limitInfo.RateWindow)
 		} else {
-			logger.Infof(htcondorlogging.DestinationGeneral, "re-adopted limit %s (%s): %d jobs/%ds (expression %q)",
+			m.logger.Infof(htcondorlogging.DestinationGeneral, "re-adopted limit %s (%s): %d jobs/%ds (expression %q)",
 				limitInfo.UUID, limitInfo.Name, limitInfo.RateCount, limitInfo.RateWindow, limitInfo.Expression)
 		}
 	}
 
 	if len(m.activeLimits) > 0 {
-		logger.Infof(htcondorlogging.DestinationGeneral, "re-adopted %d existing limits from schedd", len(m.activeLimits))
+		m.logger.Infof(htcondorlogging.DestinationGeneral, "re-adopted %d existing limits from schedd", len(m.activeLimits))
 	}
+	return nil
+}
 
-	return m
+// limitOrigin derives a limit's origin from its name (Rule.LimitName).
+func limitOrigin(name string) (ratelimit.Origin, bool) {
+	for _, o := range []ratelimit.Origin{ratelimit.OriginStatic, ratelimit.OriginDynamic} {
+		if strings.HasPrefix(name, "pelican_"+string(o)+"_") {
+			return o, true
+		}
+	}
+	return "", false
 }
 
 // reconcile makes the schedd's startup limits match the given rule set: it
@@ -201,46 +304,189 @@ func (m *limitManager) reconcile(ctx context.Context, rules []ratelimit.Rule) er
 	defer m.mu.Unlock()
 
 	if !m.cfg.enabled {
-		return nil
+		if err := m.adopt(ctx); err != nil {
+			m.disable(err)
+			// Every rule is refused for the same reason.
+			m.failures = make(map[string]limitFailure, len(rules))
+			for _, rule := range rules {
+				m.failures[rule.LimitName()] = limitFailure{rule: rule, reason: m.disabledReason}
+			}
+			return nil
+		}
+		m.logger.Infof(htcondorlogging.DestinationGeneral, "startup limits readable on schedd %s again", m.schedd.Name())
+		m.cfg.enabled = true
+		m.disabledReason = ""
 	}
 
-	now := time.Now()
-	desired := make(map[string]ratelimit.Rule, len(rules))
+	// Notice limits the schedd no longer holds before deciding what to push,
+	// so a lapsed limit is reinstalled in the same cycle.
+	if err := m.refreshLimitStats(ctx); err != nil {
+		m.logger.Infof(htcondorlogging.DestinationGeneral, "limit refresh error: %v", err)
+	}
 
+	desired := make(map[string]ratelimit.Rule, len(rules))
 	for _, rule := range rules {
 		key := rule.LimitName()
 		desired[key] = rule
 
 		existing, exists := m.activeLimits[key]
+		if exists {
+			existing.wanted = true
+		}
 		if !exists {
 			if err := m.createLimit(ctx, rule); err != nil {
-				m.logger.Infof(htcondorlogging.DestinationGeneral, "limit create error for rule %s: %v", rule.Name, err)
+				m.recordFailure(rule, err)
+			} else {
+				delete(m.failures, key)
 			}
 			continue
 		}
 
-		// Rewrite on every cycle, whether or not the rate moved. This also
-		// renews the lease, but it is not what keeps the limits alive -- see
-		// renewAll, which runs on its own timer. Rewriting here is what applies
-		// a rate the controller has just changed.
-		//
-		// shouldUpdateLimit no longer decides whether to talk to the schedd --
-		// only whether the rate has moved enough to be worth reporting.
+		// A limit is rewritten only when the rule moved (see shouldUpdateLimit)
+		// or its lease is due. Every write is a CREATE_STARTUP_LIMIT, and a
+		// schedd that refills the token bucket on update admits up to a further
+		// rate's worth of jobs each time.
 		changed := m.shouldUpdateLimit(existing, rule)
+		if !changed && !m.leaseDue(existing, time.Now()) {
+			pending := rule
+			existing.pending = &pending
+			continue
+		}
 		if err := m.renewLimit(ctx, existing, rule, changed); err != nil {
-			m.logger.Infof(htcondorlogging.DestinationGeneral, "limit renew error for rule %s: %v", rule.Name, err)
+			m.recordPushError(existing, err)
 		}
 	}
 
-	if err := m.removeStale(ctx, now, desired); err != nil {
-		m.logger.Infof(htcondorlogging.DestinationGeneral, "limit cleanup error: %v", err)
+	for key := range m.failures {
+		if _, wanted := desired[key]; !wanted {
+			delete(m.failures, key)
+		}
 	}
 
-	if err := m.refreshLimitStats(ctx); err != nil {
-		m.logger.Infof(htcondorlogging.DestinationGeneral, "limit refresh error: %v", err)
+	// A limit whose rule is not wanted is released now, whatever its recent
+	// hits. Deciding how long a dynamic rule outlives its pair leaving RED is
+	// the caller's (see Service.updateScheddLimits).
+	for key, limit := range m.activeLimits {
+		if _, wanted := desired[key]; !wanted {
+			m.releaseLimit(ctx, key, limit, "its rule is not wanted")
+		}
 	}
 
 	return nil
+}
+
+// shortReason is an error's message on one line, capped for an ad attribute.
+func shortReason(err error) string {
+	msg := strings.Join(strings.Fields(err.Error()), " ")
+	if len(msg) > 240 {
+		msg = msg[:239] + "…"
+	}
+	return msg
+}
+
+// recordFailure notes that a rule's limit could not be installed, logging at
+// error level when the reason differs from the last one recorded for it.
+func (m *limitManager) recordFailure(rule ratelimit.Rule, err error) {
+	if m.failures == nil {
+		m.failures = make(map[string]limitFailure)
+	}
+	key := rule.LimitName()
+	reason := shortReason(err)
+	if prev, ok := m.failures[key]; !ok || prev.reason != reason {
+		m.logger.Errorf(htcondorlogging.DestinationGeneral,
+			"schedd %s refused the %s limit for rule %s: %s", m.schedd.Name(), rule.Origin, rule.Name, reason)
+	}
+	m.failures[key] = limitFailure{rule: rule, reason: reason}
+}
+
+// recordPushError notes a failed rewrite of an installed limit, logging at
+// error level when the reason changes.
+func (m *limitManager) recordPushError(limit *limitState, err error) {
+	reason := shortReason(err)
+	if reason != limit.pushErr {
+		m.logger.Errorf(htcondorlogging.DestinationGeneral,
+			"schedd %s refused the update of limit %s (rule %s): %s", m.schedd.Name(), limit.uuid, limit.rule.Name, reason)
+	}
+	limit.pushErr = reason
+}
+
+// setLease changes the lease for subsequent writes; a reconfigure can change
+// it.
+func (m *limitManager) setLease(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg.lease = d
+}
+
+// renewAfter is how old a limit's last write may get before it is renewed:
+// two thirds of the lease, leaving a third of it for retries.
+func (m *limitManager) renewAfter() time.Duration {
+	lease := m.cfg.lease
+	if lease <= 0 {
+		lease = defaultLimitLease
+	}
+	return lease * 2 / 3
+}
+
+// leaseDue reports whether a limit's lease needs renewing: two thirds of the
+// way from its last write to the earlier of the expiry this daemon requested
+// and the one the schedd granted. This daemon's reading of
+// STARTUP_LIMIT_MAX_EXPIRATION can differ from the schedd's.
+func (m *limitManager) leaseDue(limit *limitState, now time.Time) bool {
+	after := m.renewAfter()
+	if !limit.grantedExpiry.IsZero() {
+		if g := limit.grantedExpiry.Sub(limit.lastUpdated) * 2 / 3; g < after {
+			after = g
+		}
+	}
+	return !now.Before(limit.lastUpdated.Add(after))
+}
+
+// learnGrant asks the schedd what expiry it granted a limit just written.
+// On failure the next reconcile's query supplies it.
+func (m *limitManager) learnGrant(ctx context.Context, limit *limitState) {
+	limits, err := m.schedd.QueryStartupLimits(ctx, limit.uuid, "")
+	if err != nil || len(limits) == 0 || limits[0].ExpiresAt <= 0 {
+		return
+	}
+	m.noteGrant(limit, time.Unix(limits[0].ExpiresAt, 0))
+}
+
+// grantedLength is the lease the schedd granted at writtenAt. The schedd
+// computes ExpiresAt from whole seconds, so the write time is truncated too.
+func grantedLength(writtenAt, expiry time.Time) time.Duration {
+	return expiry.Sub(writtenAt.Truncate(time.Second))
+}
+
+// grantSlack absorbs the schedd's whole-second ExpiresAt and the round trip.
+const grantSlack = 2 * time.Second
+
+// noteGrant records the expiry the schedd reports for a limit, and warns
+// (once, until grants are whole again) when it is shorter than requested.
+func (m *limitManager) noteGrant(limit *limitState, expiry time.Time) {
+	limit.grantedExpiry = expiry
+	if limit.requestedLease <= 0 {
+		return
+	}
+	granted := grantedLength(limit.lastUpdated, expiry)
+	if granted >= limit.requestedLease-grantSlack {
+		limit.leaseWarning = ""
+		if m.shortGrant != "" && granted >= m.cfg.lease-grantSlack {
+			m.shortGrant = ""
+			m.grantedLease = 0
+		}
+		return
+	}
+	limit.leaseWarning = fmt.Sprintf("schedd granted %s leases, requested %s; set STARTUP_LIMIT_MAX_EXPIRATION for the schedd",
+		granted, limit.requestedLease)
+	if m.shortGrant == "" {
+		m.logger.Warnf(htcondorlogging.DestinationGeneral, "schedd %s granted %s leases, requested %s; set STARTUP_LIMIT_MAX_EXPIRATION for the schedd. Renewing at two thirds of the granted lease.",
+			m.schedd.Name(), granted, limit.requestedLease)
+	}
+	m.shortGrant = limit.leaseWarning
+	if m.grantedLease == 0 || granted < m.grantedLease {
+		m.grantedLease = granted
+	}
 }
 
 // dynamicRuleName is the stable rule name for the control loop's own limit on a
@@ -248,7 +494,12 @@ func (m *limitManager) reconcile(ctx context.Context, rules []ratelimit.Rule) er
 // a previous incarnation of the daemon is recognized as this pair's limit
 // rather than orphaned and re-created.
 func dynamicRuleName(pair UserSitePair) string {
-	return sanitizeLimitLabel(pair.User) + "_at_" + sanitizeLimitLabel(pair.Site)
+	name := ratelimit.Label(pair.User, 20) + "_at_" + ratelimit.Label(pair.Site, 20)
+	// "_at_" inside a field would make two pairs read the same.
+	if strings.Contains(pair.User, "_at_") || strings.Contains(pair.Site, "_at_") {
+		name += "_" + ratelimit.ShortHash(pair.User+"\x00"+pair.Site)
+	}
+	return name
 }
 
 // dynamicRule builds the control loop's rule for a (user, site) pair from the
@@ -310,7 +561,7 @@ func (m *limitManager) shouldUpdateLimit(existing *limitState, rule ratelimit.Ru
 	}
 	// The expression can move independently of the rate (a rule's source list
 	// grows as new origins are observed), so it has to be compared too.
-	if existing.rule.ClassAdExpression(m.siteAttribute) != rule.ClassAdExpression(m.siteAttribute) {
+	if !ratelimit.SameExpression(existing.rule.ClassAdExpression(m.siteAttribute), rule.ClassAdExpression(m.siteAttribute)) {
 		return true
 	}
 	if rule.Origin == ratelimit.OriginStatic {
@@ -325,39 +576,54 @@ func (m *limitManager) shouldUpdateLimit(existing *limitState, rule ratelimit.Ru
 
 // createLimit installs a new schedd startup limit for a rule.
 func (m *limitManager) createLimit(ctx context.Context, rule ratelimit.Rule) error {
-	uuid, err := m.pushLimit(ctx, "", rule)
+	lease := m.leaseFor(rule, time.Now())
+	uuid, err := m.pushLimitWithLease(ctx, "", rule, lease)
 	if err != nil {
 		return fmt.Errorf("create startup limit: %w", err)
 	}
 
-	m.activeLimits[rule.LimitName()] = &limitState{
-		uuid:        uuid,
-		rule:        rule,
-		lastHit:     time.Now(),
-		lastUpdated: time.Now(),
-		rateCount:   rule.RateCount,
-		rateWindow:  rule.Window(),
+	limit := &limitState{
+		uuid:           uuid,
+		rule:           rule,
+		lastHit:        time.Now(),
+		lastUpdated:    time.Now(),
+		rateCount:      rule.RateCount,
+		rateWindow:     rule.Window(),
+		expression:     rule.ClassAdExpression(m.siteAttribute),
+		requestedLease: lease,
+		wanted:         true,
 	}
+	m.activeLimits[rule.LimitName()] = limit
+	m.learnGrant(ctx, limit)
 
-	m.logger.Infof(htcondorlogging.DestinationGeneral, "created %s limit %s (%s): %d jobs/%s",
-		rule.Origin, uuid, rule.Name, rule.RateCount, rule.Window())
+	m.logger.Infof(htcondorlogging.DestinationGeneral, "created %s limit %s (%s): %d jobs/%s, expression %s",
+		rule.Origin, uuid, rule.Name, rule.RateCount, rule.Window(), rule.ClassAdExpression(m.siteAttribute))
 	return nil
 }
 
 // renewLimit extends an installed limit's lease, rewriting its rate at the same
-// time. changed says whether the rate moved enough to be worth a log line --
-// renewal itself happens every cycle and would otherwise fill the log.
+// time. changed says whether the rule moved enough to be worth a log line; a
+// plain lease renewal is not logged.
 func (m *limitManager) renewLimit(ctx context.Context, existing *limitState, rule ratelimit.Rule, changed bool) error {
-	uuid, err := m.pushLimit(ctx, existing.uuid, rule)
+	lease := m.leaseFor(rule, time.Now())
+	uuid, err := m.pushLimitWithLease(ctx, existing.uuid, rule, lease)
 	if err != nil {
 		return fmt.Errorf("renew startup limit: %w", err)
 	}
 
+	if existing.rule.ClassAdExpression(m.siteAttribute) != rule.ClassAdExpression(m.siteAttribute) {
+		existing.expression = rule.ClassAdExpression(m.siteAttribute)
+	}
 	existing.uuid = uuid
 	existing.rule = rule
+	existing.pending = nil
+	existing.pushErr = ""
+	existing.grantedExpiry = time.Time{}
+	existing.requestedLease = lease
 	existing.rateCount = rule.RateCount
 	existing.rateWindow = rule.Window()
 	existing.lastUpdated = time.Now()
+	m.learnGrant(ctx, existing)
 
 	if changed {
 		m.logger.Infof(htcondorlogging.DestinationGeneral, "updated %s limit %s (%s): %d jobs/%s",
@@ -366,34 +632,36 @@ func (m *limitManager) renewLimit(ctx context.Context, existing *limitState, rul
 	return nil
 }
 
-// renewalInterval is how often renewAll has to run.
-//
-// A third of the lease, so two consecutive failures -- a schedd restart, a
-// dropped connection -- still leave a third of the lease to recover in. Tying
-// renewal to the lease rather than to a poll or advertise interval is what keeps
-// the two independent: shortening the lease shortens the renewal to match, and
-// no combination of the other intervals can produce a limit that lapses on a
-// healthy daemon.
+// renewalInterval is how often renewAll checks for due leases: a twelfth of
+// the lease, so a due limit is renewed between two thirds and three quarters
+// of the way through it, and a failed renewal is retried several times before
+// the lease runs out. The check is in memory; only due limits reach the
+// schedd.
 func (m *limitManager) renewalInterval() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	lease := m.cfg.lease
+	if m.grantedLease > 0 && (lease <= 0 || m.grantedLease < lease) {
+		lease = m.grantedLease
+	}
+	return renewalTick(lease)
+}
+
+func renewalTick(lease time.Duration) time.Duration {
 	if lease <= 0 {
 		lease = defaultLimitLease
 	}
-	if iv := lease / 3; iv >= time.Second {
+	if iv := lease / 12; iv >= minRenewalTick {
 		return iv
 	}
-	return time.Second
+	return minRenewalTick
 }
 
-// renewAll refreshes the lease on every limit currently installed, without
-// reconsidering policy.
+// renewAll renews the limits whose lease is due, without reconsidering policy.
 //
 // Renewal is a liveness signal, not a decision: it says "this daemon is still
-// here", and the limits it has already decided on stay in force until a
-// reconcile decides otherwise. Keeping it separate is what lets it run on a
-// timer derived from the lease instead of from whatever interval the policy
-// cycle happens to use -- which is how limits at the default settings used to
-// lapse, the advertise interval and the lease both being one minute.
+// here". It installs the latest rule reconcile asked for, which differs from
+// the installed one only by a rate change inside the dynamic deadband.
 func (m *limitManager) renewAll(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -401,17 +669,27 @@ func (m *limitManager) renewAll(ctx context.Context) {
 	if !m.cfg.enabled {
 		return
 	}
+	now := time.Now()
 	for _, limit := range m.activeLimits {
-		// changed=false: nothing about the rule moved, so this is silent.
-		if err := m.renewLimit(ctx, limit, limit.rule, false); err != nil {
-			m.logger.Infof(htcondorlogging.DestinationGeneral,
-				"limit lease renewal error for rule %s: %v", limit.rule.Name, err)
+		if !limit.wanted || !m.leaseDue(limit, now) {
+			continue
+		}
+		rule := limit.rule
+		if limit.pending != nil {
+			rule = *limit.pending
+		}
+		if err := m.renewLimit(ctx, limit, rule, m.shouldUpdateLimit(limit, rule)); err != nil {
+			m.recordPushError(limit, err)
 		}
 	}
 }
 
 // pushLimit sends one create-or-update to the schedd. uuid empty means create.
 func (m *limitManager) pushLimit(ctx context.Context, uuid string, rule ratelimit.Rule) (string, error) {
+	return m.pushLimitWithLease(ctx, uuid, rule, m.leaseFor(rule, time.Now()))
+}
+
+func (m *limitManager) pushLimitWithLease(ctx context.Context, uuid string, rule ratelimit.Rule, lease time.Duration) (string, error) {
 	req := &htcondor.StartupLimitRequest{
 		UUID:       uuid,
 		Tag:        m.limitTag(),
@@ -419,7 +697,7 @@ func (m *limitManager) pushLimit(ctx context.Context, uuid string, rule ratelimi
 		Expression: rule.ClassAdExpression(m.siteAttribute),
 		RateCount:  rule.RateCount,
 		RateWindow: int(rule.Window().Seconds()),
-		Expiration: int(m.leaseFor(rule, time.Now()).Seconds()),
+		Expiration: int(lease.Seconds()),
 	}
 	return m.schedd.CreateStartupLimit(ctx, req)
 }
@@ -454,25 +732,55 @@ func (m *limitManager) leaseFor(rule ratelimit.Rule, now time.Time) time.Duratio
 	return lease
 }
 
-// removeStale drops limits whose rule is no longer desired and which have not
-// been hit for the inactivity window. The delay matters: a pair can drop out of
-// RED for one poll and come straight back, and tearing the limit down and
-// rebuilding it would reset the schedd's token bucket each time.
-func (m *limitManager) removeStale(ctx context.Context, now time.Time, desired map[string]ratelimit.Rule) error {
-	for key, limit := range m.activeLimits {
-		if _, wanted := desired[key]; wanted {
-			continue
-		}
-		if now.Sub(limit.lastHit) <= m.cfg.expirationInactivity {
-			continue
-		}
-		// The schedd expires limits on its own (see pushLimit), so dropping our
-		// tracking is enough to stop refreshing it; it lapses shortly after.
-		m.logger.Infof(htcondorlogging.DestinationGeneral, "releasing stale limit %s (%s), last hit %v ago",
-			limit.uuid, key, now.Sub(limit.lastHit).Truncate(time.Second))
-		delete(m.activeLimits, key)
+// releaseLimit rewrites a limit with a one-second lease and stops tracking
+// it. Leases are long, so a limit is not left to run out; if the rewrite
+// fails it still lapses at the end of its lease.
+func (m *limitManager) releaseLimit(ctx context.Context, key string, limit *limitState, why string) {
+	m.logger.Infof(htcondorlogging.DestinationGeneral, "releasing limit %s (%s): %s", limit.uuid, key, why)
+	if err := m.shortenLease(ctx, key, limit); err != nil {
+		m.logger.Errorf(htcondorlogging.DestinationGeneral,
+			"could not release limit %s (%s); it stays in force for up to %s: %v", limit.uuid, key, m.cfg.lease, err)
 	}
-	return nil
+	delete(m.activeLimits, key)
+}
+
+// shortenLease rewrites a limit, as installed, with a one-second lease.
+func (m *limitManager) shortenLease(ctx context.Context, key string, limit *limitState) error {
+	_, err := m.schedd.CreateStartupLimit(ctx, &htcondor.StartupLimitRequest{
+		UUID:       limit.uuid,
+		Tag:        m.limitTag(),
+		Name:       key,
+		Expression: limit.rule.ClassAdExpression(m.siteAttribute),
+		RateCount:  limit.rateCount,
+		RateWindow: int(limit.rateWindow.Seconds()),
+		Expiration: 1,
+	})
+	return err
+}
+
+// releaseAll rewrites every installed limit with a one-second lease, for a
+// graceful shutdown: with a lease of hours, a stopped daemon's limits would
+// otherwise stay in force that long. A limit that cannot be rewritten lapses
+// at the end of its lease.
+func (m *limitManager) releaseAll(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.cfg.enabled {
+		return
+	}
+	released := 0
+	for key, limit := range m.activeLimits {
+		if err := m.shortenLease(ctx, key, limit); err != nil {
+			m.logger.Errorf(htcondorlogging.DestinationGeneral,
+				"could not release limit %s (%s); it stays in force for up to %s: %v", limit.uuid, key, m.cfg.lease, err)
+			continue
+		}
+		released++
+	}
+	if released > 0 {
+		m.logger.Infof(htcondorlogging.DestinationGeneral, "released %d limits on schedd %s", released, m.schedd.Name())
+	}
 }
 
 // refreshLimitStats queries the schedd to update lastHit times and statistics
@@ -488,11 +796,11 @@ func (m *limitManager) refreshLimitStats(ctx context.Context) error {
 		if len(limits) == 0 {
 			// The limit is gone from the schedd although we still want it --
 			// its lease ran out while we were not looking, or a schedd restart
-			// dropped it. Forget it so the next cycle installs it again;
-			// without this the daemon believes it is still enforcing something
-			// that no longer exists.
+			// dropped it. Forget it so reconcile installs it again; without
+			// this the daemon believes it is still enforcing something that no
+			// longer exists.
 			m.logger.Infof(htcondorlogging.DestinationGeneral,
-				"limit %s (%s) is no longer in the schedd; reinstalling on the next cycle", limit.uuid, key)
+				"limit %s (%s) is no longer in the schedd; reinstalling it", limit.uuid, key)
 			delete(m.activeLimits, key)
 			continue
 		}
@@ -512,6 +820,12 @@ func (m *limitManager) refreshLimitStats(ctx context.Context) error {
 			limit.jobsAllowed = limitInfo.JobsAllowed
 			limit.matchesIgnored = limitInfo.MatchesIgnored
 			limit.jobsSkipped = limitInfo.JobsSkipped
+			if limitInfo.Expression != "" {
+				limit.expression = limitInfo.Expression
+			}
+			if limitInfo.ExpiresAt > 0 {
+				m.noteGrant(limit, time.Unix(limitInfo.ExpiresAt, 0))
+			}
 
 			if limitInfo.LastIgnored > 0 {
 				newLastHit := time.Unix(limitInfo.LastIgnored, 0)
@@ -564,8 +878,11 @@ func (m *limitManager) limitTag() string {
 
 // parseLimitExpression extracts user and site from a limit expression using ClassAd AST parsing
 // Handles both old format: (User == "user" && TARGET.<SiteAttribute> == "site")
-// And new format: (JOB.Owner =?= "user" && stringListMember(...) && TARGET.<SiteAttribute> =?= "site")
+// And new format: (JOB.Owner =?= "user" && regexp(...) && TARGET.<SiteAttribute> =?= "site")
+// siteAttribute is PELICAN_MANAGER_SITE_ATTRIBUTE; the TARGET attribute is the
+// machine attribute derived from it.
 func parseLimitExpression(expr string, siteAttribute string) (user, site string, ok bool) {
+	siteAttribute = ratelimit.MachineSiteAttribute(siteAttribute)
 	// Wrap the expression in a ClassAd format so the parser accepts it
 	// parser.Parse only works with full ClassAd documents
 	wrappedExpr := fmt.Sprintf("[ tmp = %s ]", expr)
@@ -689,22 +1006,6 @@ func walkExprForUserAndSite(node ast.Expr, siteAttribute string) (user, site str
 	return user, site
 }
 
-// sanitizeLimitLabel cleans a string for use in limit names
-func sanitizeLimitLabel(s string) string {
-	if len(s) > 20 {
-		s = s[:20]
-	}
-	result := ""
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
-			result += string(r)
-		} else {
-			result += "_"
-		}
-	}
-	return result
-}
-
 // getLimitInfo returns the control loop's own limit for a user+site pair, if
 // one is installed. A static rule that happens to cover the same pair is not
 // reported here: these accessors feed the per-pair fields of the summary ads,
@@ -770,6 +1071,18 @@ type installedLimit struct {
 	hitCount    int64
 	jobsSkipped int64
 	lastHit     time.Time
+	expression  string
+
+	// active is false for a rule whose limit the schedd has not accepted; err
+	// says why. err is also set on an installed limit whose last update was
+	// refused.
+	active bool
+	err    string
+
+	// grantedLease is the lease the schedd granted on the last write, zero
+	// when unknown; leaseWarning is set when it is shorter than requested.
+	grantedLease time.Duration
+	leaseWarning string
 }
 
 // installedLimits returns every limit this daemon currently has in the schedd.
@@ -778,23 +1091,80 @@ type installedLimit struct {
 // limits, because that is all the per-pair ads needed. A static rule -- the
 // operator's own policy, and the thing most likely to be asked about -- was
 // therefore installed in the schedd and invisible in what the daemon published.
+// lastHitOf is when the named limit last held back a job (or was installed),
+// if it is tracked.
+func (m *limitManager) lastHitOf(name string) (time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.activeLimits[name]; ok {
+		return l.lastHit, true
+	}
+	return time.Time{}, false
+}
+
+// limitExpiry is when a limit stops applying, as best known: the expiry the
+// schedd granted, else the lease requested at the last write; zero if unknown.
+func limitExpiry(limit *limitState) time.Time {
+	if !limit.grantedExpiry.IsZero() {
+		return limit.grantedExpiry
+	}
+	if limit.requestedLease > 0 {
+		return limit.lastUpdated.Add(limit.requestedLease)
+	}
+	return time.Time{}
+}
+
+func grantedLeaseOf(limit *limitState) time.Duration {
+	if limit.grantedExpiry.IsZero() || limit.requestedLease <= 0 {
+		return 0
+	}
+	return grantedLength(limit.lastUpdated, limit.grantedExpiry)
+}
+
 func (m *limitManager) installedLimits() []installedLimit {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !m.cfg.enabled {
-		return nil
-	}
-	out := make([]installedLimit, 0, len(m.activeLimits))
-	for _, limit := range m.activeLimits {
+	out := make([]installedLimit, 0, len(m.activeLimits)+len(m.failures))
+	now := time.Now()
+	for key, f := range m.failures {
+		if _, installed := m.activeLimits[key]; installed {
+			continue // reported with the installed limit below
+		}
 		out = append(out, installedLimit{
-			rule:        limit.rule,
-			uuid:        limit.uuid,
-			rateCount:   limit.rateCount,
-			rateWindow:  limit.rateWindow,
-			hitCount:    limit.hitCount,
-			jobsSkipped: limit.jobsSkipped,
-			lastHit:     limit.lastHit,
+			rule:       f.rule,
+			rateCount:  f.rule.RateCount,
+			rateWindow: f.rule.Window(),
+			expression: f.rule.ClassAdExpression(m.siteAttribute),
+			err:        f.reason,
+		})
+	}
+	for key, limit := range m.activeLimits {
+		errText := limit.pushErr
+		if f, ok := m.failures[key]; ok && errText == "" {
+			errText = f.reason
+		}
+		active := true
+		if exp := limitExpiry(limit); !exp.IsZero() && !now.Before(exp) {
+			// Not renewed in time: the schedd no longer applies it.
+			active = false
+			if errText == "" {
+				errText = "lease expired"
+			}
+		}
+		out = append(out, installedLimit{
+			rule:         limit.rule,
+			uuid:         limit.uuid,
+			rateCount:    limit.rateCount,
+			rateWindow:   limit.rateWindow,
+			hitCount:     limit.hitCount,
+			jobsSkipped:  limit.jobsSkipped,
+			lastHit:      limit.lastHit,
+			expression:   limit.expression,
+			active:       active,
+			err:          errText,
+			leaseWarning: limit.leaseWarning,
+			grantedLease: grantedLeaseOf(limit),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].rule.Name < out[j].rule.Name })

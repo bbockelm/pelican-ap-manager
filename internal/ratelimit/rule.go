@@ -52,8 +52,8 @@ type Rule struct {
 	Origin Origin `json:"origin"`
 
 	// User and Site select which jobs the rule covers. Empty or "*" matches
-	// any. Sources, when non-empty, further narrows to jobs whose
-	// PelicanInputPrefixes name one of the listed origins.
+	// any. Sources, when non-empty, further narrows to jobs with a
+	// TransferInput URL under one of the listed prefixes (see sources.go).
 	User    string   `json:"user,omitempty"`
 	Site    string   `json:"site,omitempty"`
 	Sources []string `json:"sources,omitempty"`
@@ -144,6 +144,11 @@ func (r Rule) Validate() error {
 	}
 	if r.RateWindow < 0 {
 		return fmt.Errorf("rule %q: window must not be negative", r.Name)
+	}
+	for _, src := range r.Sources {
+		if err := ValidateSource(src); err != nil {
+			return fmt.Errorf("rule %q: %w", r.Name, err)
+		}
 	}
 	// A rule with neither a selector nor an expression would match every job in
 	// the queue. That is a plausible thing to want, but never by accident, so

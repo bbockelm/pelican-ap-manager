@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,11 @@ type fakeSchedd struct {
 
 	nextUUID int
 	pushErr  error
+	queryErr error
+
+	// maxExpiration, when set, caps the granted lease the way the schedd's
+	// STARTUP_LIMIT_MAX_EXPIRATION does.
+	maxExpiration time.Duration
 }
 
 func newFakeSchedd() *fakeSchedd {
@@ -46,9 +52,17 @@ func (f *fakeSchedd) CreateStartupLimit(_ context.Context, req *htcondor.Startup
 		f.nextUUID++
 		uuid = fmt.Sprintf("uuid-%d", f.nextUUID)
 	}
+	lease := time.Duration(req.Expiration) * time.Second
+	if f.maxExpiration > 0 && lease > f.maxExpiration {
+		lease = f.maxExpiration
+	}
+	// The schedd stores JOB.x as MY.x and unparses in its own spelling.
+	stored := strings.ReplaceAll(strings.ReplaceAll(req.Expression, "JOB.", "MY."), ", ", ",")
 	f.installed[uuid] = &htcondor.StartupLimit{
-		UUID: uuid, Tag: req.Tag, Name: req.Name, Expression: req.Expression,
+		UUID: uuid, Tag: req.Tag, Name: req.Name, Expression: stored,
 		RateCount: req.RateCount, RateWindow: req.RateWindow,
+		Expiration: int(lease.Seconds()),
+		ExpiresAt:  time.Now().Add(lease).Unix(),
 	}
 	return uuid, nil
 }
@@ -56,6 +70,9 @@ func (f *fakeSchedd) CreateStartupLimit(_ context.Context, req *htcondor.Startup
 func (f *fakeSchedd) Name() string { return "fake-schedd" }
 
 func (f *fakeSchedd) QueryStartupLimits(_ context.Context, uuid, _ string) ([]*htcondor.StartupLimit, error) {
+	if f.queryErr != nil {
+		return nil, f.queryErr
+	}
 	if uuid != "" {
 		if l, ok := f.installed[uuid]; ok {
 			return []*htcondor.StartupLimit{l}, nil
@@ -127,9 +144,11 @@ func TestLeaseIsSentInSeconds(t *testing.T) {
 	}
 }
 
-// TestLeaseIsRenewedEveryCycle is the property the daemon depends on: the limits
-// live only as long as it keeps saying so.
-func TestLeaseIsRenewedEveryCycle(t *testing.T) {
+// TestUnchangedLimitIsNotRewritten: reconcile leaves an unchanged limit alone
+// until its lease is due. Every write is a CREATE_STARTUP_LIMIT, and a schedd
+// that refills the token bucket on update admits up to a further rate's worth
+// of jobs per write.
+func TestUnchangedLimitIsNotRewritten(t *testing.T) {
 	f := newFakeSchedd()
 	m := newTestLimitManager(t, f)
 	rule := testRule(5)
@@ -139,21 +158,138 @@ func TestLeaseIsRenewedEveryCycle(t *testing.T) {
 			t.Fatalf("reconcile %d: %v", i, err)
 		}
 	}
-
-	if len(f.pushes) != 3 {
-		t.Fatalf("%d pushes across 3 cycles, want 3: an unchanged rule must still renew its lease", len(f.pushes))
+	if len(f.pushes) != 1 {
+		t.Fatalf("%d pushes across 3 cycles of an unchanged rule, want 1 (the create)", len(f.pushes))
 	}
-	// The first creates, the rest renew the same limit rather than making new ones.
 	if f.pushes[0].UUID != "" {
 		t.Errorf("first push carried UUID %q, want a create", f.pushes[0].UUID)
 	}
-	for i, p := range f.pushes[1:] {
-		if p.UUID != "uuid-1" {
-			t.Errorf("push %d renewed UUID %q, want uuid-1", i+1, p.UUID)
-		}
+
+	// Once the lease is due, reconcile renews the same limit.
+	ageLimits(m, m.renewAfter())
+	if err := m.reconcile(context.Background(), []ratelimit.Rule{rule}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(f.pushes) != 2 {
+		t.Fatalf("%d pushes after the lease came due, want 2", len(f.pushes))
+	}
+	if got := f.pushes[1].UUID; got != "uuid-1" {
+		t.Errorf("renewal pushed UUID %q, want uuid-1", got)
 	}
 	if len(f.installed) != 1 {
 		t.Errorf("%d limits installed, want 1", len(f.installed))
+	}
+}
+
+// TestSmallDynamicChangeWaitsForTheRenewal: a rate change inside the dynamic
+// deadband is not pushed on its own; the next renewal installs it.
+func TestSmallDynamicChangeWaitsForTheRenewal(t *testing.T) {
+	f := newFakeSchedd()
+	m := newTestLimitManager(t, f)
+	rule := testRule(100)
+	rule.Origin = ratelimit.OriginDynamic
+
+	if err := m.reconcile(context.Background(), []ratelimit.Rule{rule}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	rule.RateCount = 110
+	if err := m.reconcile(context.Background(), []ratelimit.Rule{rule}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(f.pushes) != 1 {
+		t.Fatalf("%d pushes for a 10%% dynamic change, want 1", len(f.pushes))
+	}
+
+	ageLimits(m, m.renewAfter())
+	m.renewAll(context.Background())
+	if len(f.pushes) != 2 {
+		t.Fatalf("%d pushes after the renewal, want 2", len(f.pushes))
+	}
+	if got := f.pushes[1].RateCount; got != 110 {
+		t.Errorf("renewal pushed rate %d, want the pending 110", got)
+	}
+}
+
+// TestReleaseAllShortensEveryLease: a graceful shutdown rewrites each limit
+// with a one-second lease, so a long lease does not keep a stopped daemon's
+// limits in force.
+func TestReleaseAllShortensEveryLease(t *testing.T) {
+	f := newFakeSchedd()
+	m := newTestLimitManager(t, f)
+	m.cfg.lease = 6 * time.Hour
+	a, b := testRule(5), testRule(7)
+	b.Name, b.User = "r2", "bob"
+	if err := m.reconcile(context.Background(), []ratelimit.Rule{a, b}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	before := len(f.pushes)
+	m.releaseAll(context.Background())
+	released := f.pushes[before:]
+	if len(released) != 2 {
+		t.Fatalf("%d releases, want 2", len(released))
+	}
+	for _, p := range released {
+		if p.UUID == "" || p.Expiration != 1 {
+			t.Errorf("release of %s: UUID %q Expiration %d, want the installed UUID and 1", p.Name, p.UUID, p.Expiration)
+		}
+	}
+}
+
+// TestShortGrantedLeaseIsRenewedInTime: pelican-man asks for a 6h lease but
+// the schedd caps it at 30s. The limit must be renewed before the 30s run out,
+// and the short grant reported once.
+func TestShortGrantedLeaseIsRenewedInTime(t *testing.T) {
+	logger, warnLines := fileLoggerLevel(t, "level=WARN")
+	f := newFakeSchedd()
+	f.maxExpiration = 30 * time.Second
+	m := newTestLimitManager(t, f)
+	m.logger = logger
+	m.cfg.lease = 6 * time.Hour
+	a, b := testRule(5), testRule(7)
+	b.Name, b.User = "r2", "bob"
+	rules := []ratelimit.Rule{a, b}
+
+	if err := m.reconcile(context.Background(), rules); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	created := len(f.pushes)
+
+	ageLimits(m, 21*time.Second) // 9s left of the granted 30s
+	m.renewAll(context.Background())
+	if got := len(f.pushes) - created; got != 2 {
+		t.Fatalf("%d renewals with 9s left of a 30s grant, want 2: renewal follows the requested 6h lease", got)
+	}
+	for _, p := range f.pushes[created:] {
+		if p.UUID == "" {
+			t.Errorf("renewal of %s created a new limit", p.Name)
+		}
+	}
+	if n := warnLines("leases, requested 6h0m0s"); n != 1 {
+		t.Errorf("%d warnings for the short grant across 4 writes, want 1", n)
+	}
+	// The schedd's whole-second ExpiresAt can make a 30s grant read as 29s.
+	if got := m.renewalInterval(); got != renewalTick(30*time.Second) && got != renewalTick(29*time.Second) {
+		t.Errorf("renewalInterval = %v, want %v (from the granted lease)", got, renewalTick(30*time.Second))
+	}
+
+	svc := &Service{limitMgr: m, scheddName: "ap2101", startTime: time.Now(), adSequence: map[string]int{}}
+	ad := staticAd(t, svc, "r")
+	if w, _ := ad["StaticLimitLeaseWarning"].(string); !strings.Contains(w, "set STARTUP_LIMIT_MAX_EXPIRATION for the schedd") {
+		t.Errorf("StaticLimitLeaseWarning = %q", w)
+	}
+	if g := ad["StaticLimitLeaseGranted"]; g != 30 && g != 29 {
+		t.Errorf("StaticLimitLeaseGranted = %v, want 30", ad["StaticLimitLeaseGranted"])
+	}
+}
+
+// ageLimits moves every tracked limit's last write, and the expiry the
+// schedd granted it, d into the past: d passes.
+func ageLimits(m *limitManager, d time.Duration) {
+	for _, l := range m.activeLimits {
+		l.lastUpdated = l.lastUpdated.Add(-d)
+		if !l.grantedExpiry.IsZero() {
+			l.grantedExpiry = l.grantedExpiry.Add(-d)
+		}
 	}
 }
 
@@ -161,10 +297,8 @@ func TestLeaseIsRenewedEveryCycle(t *testing.T) {
 // schedd -- its lease ran out while the daemon was wedged, or the schedd
 // restarted -- the daemon has to put it back.
 //
-// The renewal does that on its own: the schedd installs under whatever UUID it
-// is handed (StartupLimits[uuid] = ...), so re-pushing an unknown UUID
-// re-creates the limit. That is the path this asserts, because it is the one
-// that runs in practice.
+// reconcile queries the schedd before deciding what to push, so the limit is
+// recreated in the same cycle that notices it is gone.
 func TestLapsedLimitIsReinstalled(t *testing.T) {
 	f := newFakeSchedd()
 	m := newTestLimitManager(t, f)
@@ -287,36 +421,41 @@ func TestConfiguredLeaseIsHonored(t *testing.T) {
 	}
 }
 
-// TestRenewalIntervalLeavesRoomToFail: renewal at a third of the lease means
-// two consecutive failures -- a schedd restart, a dropped connection -- still
-// leave a third of the lease to recover in.
+// TestRenewalIntervalLeavesRoomToFail: the timer checks at a twelfth of the
+// lease and a limit is due at two thirds of it, so a failed renewal is retried
+// about four times before the lease runs out.
 func TestRenewalIntervalLeavesRoomToFail(t *testing.T) {
 	m := newTestLimitManager(t, newFakeSchedd())
 
 	m.cfg.lease = 60 * time.Second
-	if got, want := m.renewalInterval(), 20*time.Second; got != want {
-		t.Errorf("renewalInterval = %v, want %v", got, want)
-	}
-
-	// The interval must follow the lease, not any other configured interval:
-	// that coupling is what makes the poll and advertise intervals irrelevant to
-	// whether a limit survives.
-	m.cfg.lease = 15 * time.Second
 	if got, want := m.renewalInterval(), 5*time.Second; got != want {
 		t.Errorf("renewalInterval = %v, want %v", got, want)
 	}
+	if got, want := m.renewAfter(), 40*time.Second; got != want {
+		t.Errorf("renewAfter = %v, want %v", got, want)
+	}
 
-	// A lease so short that a third of it rounds toward zero would otherwise
-	// produce a ticker that never usefully fires.
+	// An admin who raises STARTUP_LIMIT_MAX_EXPIRATION to 6h gets a renewal
+	// every 4h.
+	m.cfg.lease = 6 * time.Hour
+	if got, want := m.renewAfter(), 4*time.Hour; got != want {
+		t.Errorf("renewAfter = %v, want %v", got, want)
+	}
+	if got, want := m.renewalInterval(), 30*time.Minute; got != want {
+		t.Errorf("renewalInterval = %v, want %v", got, want)
+	}
+
+	// A lease so short that a twelfth of it rounds toward zero still gets a
+	// ticker that fires at a sane rate.
 	m.cfg.lease = time.Second
-	if got := m.renewalInterval(); got < time.Second {
-		t.Errorf("renewalInterval = %v, want at least 1s", got)
+	if got := m.renewalInterval(); got != minRenewalTick {
+		t.Errorf("renewalInterval = %v, want %v", got, minRenewalTick)
 	}
 }
 
 // TestRenewAllRefreshesWithoutReconsideringPolicy: renewal is a liveness
 // signal. It must reach the schedd on its own, so that a limit survives however
-// long it is between policy cycles.
+// long it is between policy cycles, and only when the lease is due.
 func TestRenewAllRefreshesWithoutReconsideringPolicy(t *testing.T) {
 	f := newFakeSchedd()
 	m := newTestLimitManager(t, f)
@@ -327,10 +466,15 @@ func TestRenewAllRefreshesWithoutReconsideringPolicy(t *testing.T) {
 	pushesAfterReconcile := len(f.pushes)
 
 	m.renewAll(context.Background())
-	m.renewAll(context.Background())
+	if got := len(f.pushes) - pushesAfterReconcile; got != 0 {
+		t.Fatalf("%d pushes from a renewal of a fresh lease, want 0", got)
+	}
 
-	if got := len(f.pushes) - pushesAfterReconcile; got != 2 {
-		t.Fatalf("%d pushes from 2 renewals, want 2: the lease is not being refreshed off the policy cycle", got)
+	ageLimits(m, m.renewAfter())
+	m.renewAll(context.Background())
+	m.renewAll(context.Background())
+	if got := len(f.pushes) - pushesAfterReconcile; got != 1 {
+		t.Fatalf("%d pushes from 2 renewals of a due lease, want 1", got)
 	}
 	// Renewal extends what is there; it must not create a second limit.
 	if len(f.installed) != 1 {
@@ -342,6 +486,38 @@ func TestRenewAllRefreshesWithoutReconsideringPolicy(t *testing.T) {
 	}
 	if want := int(defaultLimitLease.Seconds()); last.Expiration != want {
 		t.Errorf("renewal Expiration = %d, want %d", last.Expiration, want)
+	}
+}
+
+// TestAdoptedLimitIsRenewedBeforeItsScheddExpiry: an adopted limit's lease is
+// what the schedd reports, not the time of adoption.
+func TestAdoptedLimitIsRenewedBeforeItsScheddExpiry(t *testing.T) {
+	f := newFakeSchedd()
+	f.installed["old"] = &htcondor.StartupLimit{
+		UUID: "old", Tag: "test-schedd", Name: testRule(5).LimitName(),
+		Expression: testRule(5).ClassAdExpression("GLIDEIN_Site"),
+		RateCount:  5, RateWindow: 60,
+		ExpiresAt: time.Now().Add(30 * time.Second).Unix(),
+	}
+	m := newTestLimitManager(t, f)
+	if err := m.adopt(context.Background()); err != nil {
+		t.Fatalf("adopt: %v", err)
+	}
+	if err := m.reconcile(context.Background(), []ratelimit.Rule{testRule(5)}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	m.renewAll(context.Background())
+	if len(f.pushes) != 0 {
+		t.Fatalf("%d pushes right after adoption, want 0", len(f.pushes))
+	}
+	ageLimits(m, 21*time.Second) // two thirds of the 30s left
+	m.renewAll(context.Background())
+	if len(f.pushes) != 1 || f.pushes[0].UUID != "old" {
+		t.Fatalf("pushes = %d, want one renewal of the adopted limit 9s from expiry", len(f.pushes))
+	}
+	m.renewAll(context.Background())
+	if len(f.pushes) != 1 {
+		t.Errorf("%d pushes, want 1: the renewal resets the lease", len(f.pushes))
 	}
 }
 
@@ -357,10 +533,21 @@ func TestRenewAllSurvivesAFailedRenewal(t *testing.T) {
 		t.Fatalf("reconcile: %v", err)
 	}
 
+	ageLimits(m, m.renewAfter())
 	f.pushErr = fmt.Errorf("schedd unreachable")
 	m.renewAll(context.Background()) // must not panic or wipe state
+	if got := m.installedLimits()[0].err; !strings.Contains(got, "schedd unreachable") {
+		t.Errorf("err = %q after a failed renewal, want the reason", got)
+	}
 	f.pushErr = nil
-	m.renewAll(context.Background())
+	pushes := len(f.pushes)
+	m.renewAll(context.Background()) // still due
+	if len(f.pushes) != pushes+1 {
+		t.Errorf("failed renewal was not retried")
+	}
+	if got := m.installedLimits()[0].err; got != "" {
+		t.Errorf("err = %q after a successful renewal, want empty", got)
+	}
 
 	if len(m.activeLimits) != 1 {
 		t.Fatalf("%d tracked limits after a failed renewal, want 1", len(m.activeLimits))
@@ -394,8 +581,8 @@ func TestRenewAllIsQuietWhenDisabled(t *testing.T) {
 // reinstalled on the next cycle, with a gap in between where nothing was
 // throttled. Nothing errored; nothing logged; the daemon looked healthy.
 //
-// The renewal interval must be strictly, comfortably shorter than the lease,
-// and it must not depend on either of the other intervals.
+// The renewal check must run well inside the lease, and it must not depend on
+// either of the other intervals.
 func TestDefaultsDoNotLapse(t *testing.T) {
 	// The real defaults, loaded rather than restated, so this cannot pass
 	// against numbers that have since moved.
@@ -416,8 +603,8 @@ func TestDefaultsDoNotLapse(t *testing.T) {
 	}
 
 	renew := s.renewalInterval()
-	if renew >= cfg.LimitLease {
-		t.Fatalf("renewal every %v against a %v lease: limits lapse between renewals", renew, cfg.LimitLease)
+	if renew*3 >= cfg.LimitLease {
+		t.Fatalf("renewal check every %v against a %v lease: limits lapse between renewals", renew, cfg.LimitLease)
 	}
 	if renew >= s.advertiseInterval {
 		t.Errorf("renewal interval %v is not shorter than the advertise interval %v; it is still coupled to the policy cycle",
@@ -543,7 +730,7 @@ func TestStaticLimitsArePublished(t *testing.T) {
 		t.Fatalf("reconcile: %v", err)
 	}
 
-	ads := svc.buildStaticLimitAds(nil)
+	ads := svc.buildStaticLimitAds()
 	if len(ads) != 1 {
 		t.Fatalf("%d static limit ads, want 1", len(ads))
 	}
@@ -588,7 +775,7 @@ func TestStaticAndDynamicLimitsAreDistinguishable(t *testing.T) {
 		t.Fatalf("reconcile: %v", err)
 	}
 
-	ads := svc.buildStaticLimitAds(nil)
+	ads := svc.buildStaticLimitAds()
 	if len(ads) != 1 {
 		t.Fatalf("%d ads, want only the static one (the dynamic limit is reported on its pair ad)", len(ads))
 	}
@@ -597,11 +784,11 @@ func TestStaticAndDynamicLimitsAreDistinguishable(t *testing.T) {
 	}
 }
 
-// TestStaticLimitDoesNotDuplicateItsPairAd: when a static rule names both a user
-// and a site that already has an observation ad, that ad describes the same
-// limit alongside the traffic. Publishing a second one would double-count the
-// pair in anything summing over the ads.
-func TestStaticLimitDoesNotDuplicateItsPairAd(t *testing.T) {
+// TestStaticLimitIsPublishedAlongsideItsPairAd: a static rule whose (user,
+// site) pair has an observation ad still gets its own ad. The observation ad
+// carries none of the rule's attributes, so suppressing the static one hid its
+// expression and warnings.
+func TestStaticLimitIsPublishedAlongsideItsPairAd(t *testing.T) {
 	f := newFakeSchedd()
 	m := newTestLimitManager(t, f)
 	svc := &Service{limitMgr: m, scheddName: "ap2101", startTime: time.Now(), adSequence: map[string]int{}}
@@ -613,15 +800,17 @@ func TestStaticLimitDoesNotDuplicateItsPairAd(t *testing.T) {
 	if err := m.reconcile(context.Background(), []ratelimit.Rule{rule}); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
+	svc.siteWarnings = map[string]string{"ligo_ucsd": "no machine ad has GLIDEIN_Site = \"UCSD\""}
 
-	covered := map[UserSitePair]struct{}{{User: "ligo", Site: "UCSD"}: {}}
-	if ads := svc.buildStaticLimitAds(covered); len(ads) != 0 {
-		t.Errorf("%d ads for a pair that already has an observation ad, want 0", len(ads))
+	ads := svc.buildStaticLimitAds()
+	if len(ads) != 1 {
+		t.Fatalf("%d ads, want 1", len(ads))
 	}
-
-	// But an uncovered pair still gets one.
-	if ads := svc.buildStaticLimitAds(nil); len(ads) != 1 {
-		t.Errorf("%d ads for an uncovered pair, want 1", len(ads))
+	if ads[0]["StaticLimitWarning"] == nil || ads[0]["StaticLimitExpression"] == "" {
+		t.Errorf("ad lacks the warning or expression: %v", ads[0])
+	}
+	if ads[0]["StaticLimitActive"] != true {
+		t.Errorf("StaticLimitActive = %v, want true", ads[0]["StaticLimitActive"])
 	}
 }
 
@@ -629,7 +818,7 @@ func TestStaticLimitDoesNotDuplicateItsPairAd(t *testing.T) {
 // too old for startup limits disables the manager, and advertising must carry on.
 func TestStaticLimitAdsAreEmptyWithoutALimitManager(t *testing.T) {
 	svc := &Service{scheddName: "ap2101", startTime: time.Now(), adSequence: map[string]int{}}
-	if ads := svc.buildStaticLimitAds(nil); len(ads) != 0 {
+	if ads := svc.buildStaticLimitAds(); len(ads) != 0 {
 		t.Errorf("%d ads with no limit manager, want 0", len(ads))
 	}
 }

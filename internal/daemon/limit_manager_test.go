@@ -44,6 +44,14 @@ func TestParseLimitExpression(t *testing.T) {
 			wantOk:        true,
 		},
 		{
+			name:          "job-ad site attribute reads the machine attribute",
+			expr:          `(JOB.Owner =?= "frank" && TARGET.GLIDEIN_ResourceName =?= "UCSD")`,
+			siteAttribute: "MachineAttrGLIDEIN_ResourceName0",
+			wantUser:      "frank",
+			wantSite:      "UCSD",
+			wantOk:        true,
+		},
+		{
 			name:          "invalid expression",
 			expr:          `not a valid expression`,
 			siteAttribute: "GLIDEIN_Site",

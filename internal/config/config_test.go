@@ -249,6 +249,30 @@ func TestPollIntervalNoLongerAffectsTheLease(t *testing.T) {
 	}
 }
 
+// TestLeaseFollowsTheScheddCeiling: the lease is STARTUP_LIMIT_MAX_EXPIRATION,
+// the schedd's default when unset, and PELICAN_MANAGER_LIMIT_LEASE only
+// shortens it.
+func TestLeaseFollowsTheScheddCeiling(t *testing.T) {
+	cases := []struct {
+		macros map[string]string
+		want   time.Duration
+	}{
+		{nil, 5 * time.Minute},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "21600"}, 6 * time.Hour},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "21600", "PELICAN_MANAGER_LIMIT_LEASE": "1h"}, time.Hour},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "300", "PELICAN_MANAGER_LIMIT_LEASE": "10m"}, 5 * time.Minute},
+	}
+	for _, tc := range cases {
+		cfg, err := LoadFrom(newCondorConfig(t, tc.macros))
+		if err != nil {
+			t.Fatalf("LoadFrom(%v): %v", tc.macros, err)
+		}
+		if cfg.LimitLease != tc.want {
+			t.Errorf("%v: LimitLease = %v, want %v", tc.macros, cfg.LimitLease, tc.want)
+		}
+	}
+}
+
 // TestStateDBFollowsTheRuleDB: one htcondordb is the common case, so a site
 // that already put its rules there should not have to name the same address
 // twice.
@@ -330,6 +354,34 @@ func TestDBLagBytesRejectsNonsense(t *testing.T) {
 			"PELICAN_MANAGER_DB_MAX_LAG_BYTES": bad,
 		})); err == nil {
 			t.Errorf("accepted %q as a byte count", bad)
+		}
+	}
+}
+
+// TestScheddMaxExpirationIsReadAsTheScheddWould: the schedd's own value wins
+// over the bare name, and an expression is evaluated as param_integer does.
+func TestScheddMaxExpirationIsReadAsTheScheddWould(t *testing.T) {
+	cases := []struct {
+		macros  map[string]string
+		want    time.Duration
+		warning bool
+	}{
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "6*3600"}, 6 * time.Hour, false},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "(2 * 60) + 30"}, 150 * time.Second, false},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "600", "SCHEDD.STARTUP_LIMIT_MAX_EXPIRATION": "7200"}, 2 * time.Hour, false},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "six hours"}, 5 * time.Minute, true},
+		{map[string]string{"STARTUP_LIMIT_MAX_EXPIRATION": "-5"}, 5 * time.Minute, true},
+	}
+	for _, c := range cases {
+		cfg, err := LoadFrom(newCondorConfig(t, c.macros))
+		if err != nil {
+			t.Fatalf("%v: LoadFrom: %v", c.macros, err)
+		}
+		if cfg.LimitLease != c.want {
+			t.Errorf("%v: lease %s, want %s", c.macros, cfg.LimitLease, c.want)
+		}
+		if got := cfg.LimitLeaseWarning != ""; got != c.warning {
+			t.Errorf("%v: warning %q, want warning=%v", c.macros, cfg.LimitLeaseWarning, c.warning)
 		}
 	}
 }
