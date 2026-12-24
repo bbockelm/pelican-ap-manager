@@ -2,9 +2,9 @@ package webserver
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
+	htcondor "github.com/htcondor/golang-htcondor"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
 
 	pelicanconfig "github.com/bbockelm/pelican-ap-manager/internal/config"
@@ -37,10 +37,6 @@ func LoadConfig(condorCfg *condorconfig.Config) (*ServerConfig, error) {
 	if spoolDir == "" {
 		spoolDir = "./data"
 	}
-	logDir := macroValue(condorCfg, "LOG")
-	if logDir == "" {
-		logDir = "./log"
-	}
 
 	cfg := &ServerConfig{
 		SocketPath:     fmt.Sprintf("%s/pelican_manager.sock", spoolDir),
@@ -71,16 +67,20 @@ func LoadConfig(condorCfg *condorconfig.Config) (*ServerConfig, error) {
 	}
 
 	// The schedd address feeds the golang-htcondor HTTP API handler mounted at
-	// /api/. Configured explicitly, or discovered from the schedd's address
-	// file the way condor tools do.
+	// /api/. Configured explicitly, or read from the schedd's address file
+	// (SCHEDD_ADDRESS_FILE, by default $(SPOOL)/.schedd_address) as condor
+	// tools do. The whole sinful string is kept: behind a shared port, its
+	// ?sock= is what reaches the schedd.
 	if scheddHost := macroValue(condorCfg, "SCHEDD_HOST"); scheddHost != "" {
 		scheddPort := macroValue(condorCfg, "SCHEDD_PORT")
 		if scheddPort == "" {
 			scheddPort = "9618"
 		}
 		cfg.ScheddAddr = fmt.Sprintf("%s:%s", scheddHost, scheddPort)
-	} else if addr := readScheddAddressFile(logDir); addr != "" {
-		cfg.ScheddAddr = addr
+	} else if path := htcondor.AddressFilePath(condorCfg, "SCHEDD"); path != "" {
+		if addr, err := htcondor.ReadAddressFile(path); err == nil {
+			cfg.ScheddAddr = strings.TrimSpace(addr)
+		}
 	}
 
 	return cfg, nil
@@ -96,35 +96,5 @@ func macroValue(cfg *condorconfig.Config, name string) string {
 	if v, ok := cfg.Get(name); ok {
 		return v
 	}
-	return ""
-}
-
-// readScheddAddressFile reads the schedd's sinful address from
-// LOG/.schedd_address, returning just the host:port.
-func readScheddAddressFile(logDir string) string {
-	if logDir == "" {
-		return ""
-	}
-
-	data, err := os.ReadFile(fmt.Sprintf("%s/.schedd_address", logDir))
-	if err != nil {
-		return ""
-	}
-
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.Contains(line, "(null)") {
-			continue
-		}
-		if strings.HasPrefix(line, "<") {
-			if idx := strings.Index(line, "?"); idx > 0 {
-				return line[1:idx]
-			}
-			if idx := strings.Index(line, ">"); idx > 0 {
-				return line[1:idx]
-			}
-		}
-	}
-
 	return ""
 }
