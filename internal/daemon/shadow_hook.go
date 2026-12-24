@@ -10,6 +10,7 @@ import (
 	"github.com/bbockelm/pelican-ap-manager/internal/hookapi"
 	"github.com/bbockelm/pelican-ap-manager/internal/jobqueue"
 	"github.com/bbockelm/pelican-ap-manager/internal/sandboxcheck"
+	"github.com/bbockelm/pelican-ap-manager/internal/shadowhook"
 	"github.com/htcondor/golang-htcondor/droppriv"
 )
 
@@ -137,7 +138,7 @@ func (s *Service) buildShadowHookAds() []map[string]any {
 		schedd = "local"
 	}
 	name := "pelican-shadow-hook@" + sanitizeLabel(schedd)
-	return []map[string]any{{
+	ad := map[string]any{
 		"Name":                       name,
 		"MyType":                     "PelicanShadowHook",
 		"UpdateSequenceNumber":       s.getNextSequence(name),
@@ -159,5 +160,25 @@ func (s *Service) buildShadowHookAds() []map[string]any {
 		"HookRateLimitedTotal":       st.RateLimited,
 		"HookOutboundRequestsTotal":  st.OutboundRequests,
 		"HookHintNotHonoredTotal":    st.HintNotHonored,
-	}}
+
+		"HookAnswersOKTotal":             st.Answers[shadowhook.StatusOK],
+		"HookAnswersPartialTotal":        st.Answers[shadowhook.StatusPartial],
+		"HookAnswersFailedTotal":         st.Answers[shadowhook.StatusFailed],
+		"HookAnswersDeniedTotal":         st.Answers[shadowhook.StatusDenied],
+		"HookAnswersUnknownJobTotal":     st.Answers[shadowhook.StatusUnknownJob],
+		"HookAnswersErrorTotal":          st.Answers[shadowhook.StatusError],
+		"HookInputsTotal":                st.Inputs,
+		"HookChecksumsReportedTotal":     st.ChecksumsReported,
+		"HookChecksumLookupsFailedTotal": st.ChecksumLookupsFailed,
+		"HookLatencySamples":             st.LatencySamples,
+	}
+	if !st.LastAnswer.IsZero() {
+		ad["HookLastAnswerTime"] = st.LastAnswer.Unix()
+	}
+	if st.LatencySamples > 0 {
+		ad["HookLatencyP50Seconds"] = st.LatencyP50.Seconds()
+		ad["HookLatencyP90Seconds"] = st.LatencyP90.Seconds()
+		ad["HookLatencyMaxSeconds"] = st.LatencyMax.Seconds()
+	}
+	return []map[string]any{ad}
 }

@@ -267,20 +267,7 @@ func LoadFrom(condorCfg *condorconfig.Config) (*Config, error) {
 	if v := firstStringMacro(condorCfg, macroInfoPath, macroInfoPathLegacy); v != "" {
 		cfg.InfoPath = v
 	}
-	if v := firstStringMacro(condorCfg, macroCollectorHost, macroCollectorHostLegacy); v != "" {
-		cfg.CollectorHost = v
-	}
-
-	// If COLLECTOR_HOST ends with :0 or is not resolvable, try reading .collector_address file
-	if needsCollectorAddressFile(cfg.CollectorHost) {
-		if addr := readCollectorAddressFile(cfg.LogPath); addr != "" {
-			cfg.CollectorHost = addr
-		}
-	}
-
-	if v := firstStringMacro(condorCfg, macroScheddName, macroScheddNameLegacy); v != "" {
-		cfg.ScheddName = v
-	}
+	cfg.CollectorHost, cfg.ScheddName = CollectorAndSchedd(condorCfg)
 
 	if v := firstStringMacro(condorCfg, macroSiteAttribute, macroSiteAttributeLegacy); v != "" {
 		cfg.SiteAttribute = v
@@ -512,6 +499,30 @@ func (c *Config) EnvMap() map[string]string {
 		macroJobMirrorPath:     c.JobMirrorPath,
 		macroJobQueueLog:       c.JobQueueLogPath,
 	}
+}
+
+// CollectorAndSchedd returns the collector pelican-man advertises to and the
+// schedd name it publishes its ads under (ScheddName), as LoadFrom derives
+// them. pelican-web uses it to find those ads.
+func CollectorAndSchedd(condorCfg *condorconfig.Config) (collector, schedd string) {
+	collector, schedd = defaultCollectorHost, defaultScheddName
+	if v := firstStringMacro(condorCfg, macroCollectorHost, macroCollectorHostLegacy); v != "" {
+		collector = v
+	}
+	// If COLLECTOR_HOST ends with :0 or is not resolvable, try reading .collector_address file
+	if needsCollectorAddressFile(collector) {
+		logDir := firstStringMacro(condorCfg, "LOG")
+		if logDir == "" {
+			logDir = "./log"
+		}
+		if addr := readCollectorAddressFile(logDir); addr != "" {
+			collector = addr
+		}
+	}
+	if v := firstStringMacro(condorCfg, macroScheddName, macroScheddNameLegacy); v != "" {
+		schedd = v
+	}
+	return collector, schedd
 }
 
 func parseDurationMacro(cfg *condorconfig.Config, names ...string) (time.Duration, error) {

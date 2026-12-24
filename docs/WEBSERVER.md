@@ -160,6 +160,24 @@ Upload the output sandbox for a job as a gzipped tarball. The tarball is extract
 - Thread-local privilege transitions ensure isolation
 - Root privileges are never used for actual file I/O
 
+## Status page
+
+`GET /status` is a read-only page showing what `pelican-man` advertises to the collector for this schedd:
+
+- **Health**: `pelican-man` version, last advertise time, and the mode of rate limiting, sandbox validation and the shadow hook (from the `PelicanManager` ad).
+- **Rate limits**: static and dynamic limits with their expression, rate, installed state, expiry, counters and warnings (from `PelicanLimit` ads).
+- **Sandbox validation**: job and input counts, recent holds, and sandboxes with a validation state (from the `PelicanSandboxValidation` and `PelicanSandbox` ads).
+- **Shadow hook**: answers by status, inputs, checksum outcomes and latency (from the `PelicanShadowHook` ad).
+
+The attributes are listed in [pelican-summary-ad-attributes.md](pelican-summary-ad-attributes.md) and [pelican-limit-ad-attributes.md](pelican-limit-ad-attributes.md). `pelican-web` queries `COLLECTOR_HOST` (or `PELICAN_MANAGER_COLLECTOR_HOST`) on each request.
+
+Access:
+
+- On the Unix socket the caller is the peer's account: `curl --unix-socket $(condor_config_val PELICAN_REGISTRATION_SOCKET) -k https://localhost/status` (the socket serves TLS).
+- Over TCP the caller is whoever the `/api/` mount authenticates (bearer token or browser session).
+- The caller must be listed in `QUEUE_SUPER_USERS` (the `SCHEDD.QUEUE_SUPER_USERS` value if set), compared as the bare name and as `name@$(UID_DOMAIN)`.
+- An unauthenticated caller gets 401; an authenticated caller not in the list gets 403.
+
 ## Database
 
 The web server uses SQLite to store:

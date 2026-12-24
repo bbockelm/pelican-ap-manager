@@ -168,6 +168,7 @@ func (p *Preparer) checksum(ctx context.Context, owner string, hi hookInput, tok
 		ttl := p.Config().ChecksumTTL
 		if len(agreed) == 0 {
 			ttl = min(ttl, failureTTL)
+			p.stats.checksumLookupsFailed.Add(1)
 		} else {
 			p.stats.checksums.Add(1)
 		}

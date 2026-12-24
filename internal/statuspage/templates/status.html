@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pelican-man status{{if .Schedd}}: {{.Schedd}}{{end}}</title>
+<link rel="stylesheet" href="/status/static/status.css">
+<script src="/status/static/status.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>pelican-man status</h1>
+  <p class="meta">Schedd <strong>{{if .Schedd}}{{.Schedd}}{{else}}(unnamed){{end}}</strong> · page built {{.GeneratedAt.Text}}</p>
+</header>
+
+{{if .QueryError}}
+<div class="banner banner-error" role="alert">Collector query failed: {{.QueryError}}</div>
+{{end}}
+
+<section id="health">
+  <h2>pelican-man</h2>
+  {{with .Manager}}
+  <dl class="facts">
+    <div><dt>Version</dt><dd>{{if .Version}}{{.Version}}{{else}}—{{end}}</dd></div>
+    <div><dt>Started</dt><dd>{{if .Started.Set}}<time datetime="{{.Started.Text}}">{{.Started.Text}}</time> ({{.Started.Ago}}){{else}}—{{end}}</dd></div>
+    <div><dt>Last advertised</dt><dd>{{if .LastAdvertise.Set}}{{.LastAdvertise.Text}} ({{.LastAdvertise.Ago}}){{if .Stale}} <span class="badge badge-error">stale</span>{{end}}{{else}}—{{end}}</dd></div>
+    <div><dt>Advertise interval</dt><dd>{{window .Interval}}</dd></div>
+  </dl>
+  <table class="sortable compact" id="modes">
+    <thead><tr><th>Feature</th><th>Mode</th></tr></thead>
+    <tbody>
+      <tr><td>Rate limits</td><td><span class="badge mode-{{.RateLimitMode}}">{{.RateLimitMode}}</span></td></tr>
+      <tr><td>Sandbox validation</td><td><span class="badge mode-{{.ValidationMode}}">{{.ValidationMode}}</span></td></tr>
+      <tr><td>Shadow hook</td><td><span class="badge mode-{{.HookMode}}">{{.HookMode}}</span></td></tr>
+    </tbody>
+  </table>
+  {{else}}
+  <p class="empty">No pelican-man ad for this schedd.</p>
+  {{end}}
+</section>
+
+<section id="rate-limits">
+  <h2>Rate limits</h2>
+  {{if .Limits}}
+  <div class="toolbar">
+    <input type="search" class="filter" data-table="limits" placeholder="Filter rate limits" aria-label="Filter rate limits">
+    <span class="filter-count" data-table="limits">{{len .Limits}} rows</span>
+  </div>
+  <div class="scroll">
+  <table class="sortable" id="limits">
+    <thead><tr>
+      <th>Rule</th><th>Kind</th><th>Match</th><th>Rate</th><th>Installed</th><th>Expires</th><th>Lease</th>
+      <th>Matched</th><th>Allowed</th><th>Skipped</th><th>Last hit</th><th>Problems</th>
+    </tr></thead>
+    <tbody>
+    {{range .Limits}}
+      <tr>
+        <td>{{.Name}}</td>
+        <td>{{.Kind}}</td>
+        <td><code>{{.Match}}</code>{{if .ScheddExp}}<div class="sub">schedd: <code>{{.ScheddExp}}</code></div>{{end}}</td>
+        <td data-sort="{{.Rate}}">{{.Rate}} per {{window .Window}}</td>
+        <td>{{if .Installed}}<span class="badge badge-ok">yes</span>{{else}}<span class="badge badge-muted">no</span>{{end}}</td>
+        <td data-sort="{{.Expires.Unix}}">{{if .Expires.Set}}{{.Expires.Text}} ({{.Expires.Ago}}){{else}}never{{end}}</td>
+        <td data-sort="{{.Lease.Value}}">{{if .Lease.OK}}{{window .Lease.Value}}{{else}}—{{end}}</td>
+        <td data-sort="{{.Matched.Value}}">{{if .Matched.OK}}{{.Matched.Value}}{{else}}—{{end}}</td>
+        <td data-sort="{{.Allowed.Value}}">{{if .Allowed.OK}}{{.Allowed.Value}}{{else}}—{{end}}</td>
+        <td data-sort="{{.Skipped.Value}}">{{if .Skipped.OK}}{{.Skipped.Value}}{{else}}—{{end}}</td>
+        <td data-sort="{{.LastHit.Unix}}">{{if .LastHit.Set}}{{.LastHit.Ago}}{{else}}never{{end}}</td>
+        <td data-sort="{{len .Problems}}">{{range .Problems}}<div class="problem problem-{{.Level}}">{{.Text}}</div>{{end}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}
+  <p class="empty">No rate limits.</p>
+  {{end}}
+</section>
+
+<section id="sandbox-validation">
+  <h2>Sandbox validation</h2>
+  {{$mode := ""}}{{with .Manager}}{{$mode = .ValidationMode}}{{end}}{{with .Validation}}{{$mode = .Mode}}{{end}}
+  {{if eq $mode "off"}}
+  <p class="empty">Sandbox validation is off.</p>
+  {{else if not .Validation}}
+  <p class="empty">No sandbox validation ad.</p>
+  {{else}}
+  {{with .Validation}}
+  <dl class="facts">
+    <div><dt>Mode</dt><dd><span class="badge mode-{{.Mode}}">{{.Mode}}</span></dd></div>
+    <div><dt>Last cycle</dt><dd>{{if .LastCycle.Set}}{{.LastCycle.Text}} ({{.LastCycle.Ago}}){{else}}none yet{{end}}</dd></div>
+  </dl>
+  <div class="grid">
+    <div>
+      <h3>Jobs, last cycle</h3>
+      {{template "kvtable" .Jobs}}
+    </div>
+    <div>
+      <h3>Inputs by state, last cycle</h3>
+      {{template "kvtable" .Inputs}}
+    </div>
+    <div>
+      <h3>Since pelican-man started</h3>
+      {{template "kvtable" .Activity}}
+    </div>
+  </div>
+  {{end}}
+
+  <h3>Holds</h3>
+  {{if .Holds}}
+  <div class="toolbar">
+    <input type="search" class="filter" data-table="holds" placeholder="Filter holds" aria-label="Filter holds">
+    <span class="filter-count" data-table="holds">{{len .Holds}} rows</span>
+  </div>
+  <div class="scroll">
+  <table class="sortable" id="holds">
+    <thead><tr><th>Time</th><th>Jobs</th><th>Asked</th><th>Held</th><th>Reason</th><th>Error</th></tr></thead>
+    <tbody>
+    {{range .Holds}}
+      <tr>
+        <td data-sort="{{.At.Unix}}">{{.At.Text}} ({{.At.Ago}})</td>
+        <td>{{.Jobs}}</td>
+        <td data-sort="{{.JobCount}}">{{.JobCount}}</td>
+        <td data-sort="{{.Held}}">{{.Held}}</td>
+        <td>{{.Reason}}</td>
+        <td>{{if .Error}}<span class="problem problem-error">{{.Error}}</span>{{end}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else if eq $mode "observing"}}
+  <p class="empty">No holds: observing mode holds no jobs.</p>
+  {{else}}
+  <p class="empty">No holds.</p>
+  {{end}}
+
+  <h3>Sandboxes</h3>
+  {{if .Sandboxes}}
+  <div class="toolbar">
+    <input type="search" class="filter" data-table="sandboxes" placeholder="Filter sandboxes" aria-label="Filter sandboxes">
+    <span class="filter-count" data-table="sandboxes">{{len .Sandboxes}} rows</span>
+  </div>
+  <div class="scroll">
+  <table class="sortable" id="sandboxes">
+    <thead><tr><th>Sandbox</th><th>State</th><th>Objects checked</th><th>Checked</th><th>Error</th></tr></thead>
+    <tbody>
+    {{range .Sandboxes}}
+      <tr>
+        <td><code>{{.Name}}</code></td>
+        <td data-sort="{{.Severity}}"><span class="badge state-{{.State}}">{{.State}}</span></td>
+        <td data-sort="{{.Objects}}">{{.Objects}}</td>
+        <td data-sort="{{.Checked.Unix}}">{{if .Checked.Set}}{{.Checked.Ago}}{{else}}—{{end}}</td>
+        <td>{{.Error}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}
+  <p class="empty">No sandboxes with validation results.</p>
+  {{end}}
+  {{end}}
+</section>
+
+<section id="shadow-hook">
+  <h2>Shadow hook</h2>
+  {{$hookMode := ""}}{{with .Manager}}{{$hookMode = .HookMode}}{{end}}
+  {{if and (eq $hookMode "off") (not .Hook)}}
+  <p class="empty">The shadow hook API is off.</p>
+  {{else if not .Hook}}
+  <p class="empty">No shadow hook ad.</p>
+  {{else}}
+  {{with .Hook}}
+  <dl class="facts">
+    <div><dt>Last answer</dt><dd>{{if .LastAnswer.Set}}{{.LastAnswer.Text}} ({{.LastAnswer.Ago}}){{else}}none yet{{end}}</dd></div>
+  </dl>
+  <div class="grid">
+    <div>
+      <h3>Answers by status</h3>
+      {{template "kvtable" .Answers}}
+    </div>
+    <div>
+      <h3>Latency, recent answers</h3>
+      {{if .Latency}}{{template "kvtable" .Latency}}{{else}}<p class="empty">No answers yet.</p>{{end}}
+      {{if .Config}}<h3>Configuration</h3>{{template "kvtable" .Config}}{{end}}
+    </div>
+    <div>
+      <h3>Work since pelican-man started</h3>
+      {{template "kvtable" .Work}}
+    </div>
+  </div>
+  {{end}}
+  {{end}}
+</section>
+</body>
+</html>
+{{define "kvtable"}}
+{{if .}}
+<table class="sortable compact">
+  <thead><tr><th>Measure</th><th>Value</th></tr></thead>
+  <tbody>
+  {{range .}}<tr><td>{{.Name}}</td><td class="num" data-sort="{{.Sort}}">{{.Value}}</td></tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<p class="empty">No data.</p>
+{{end}}
+{{end}}

@@ -612,11 +612,16 @@ pelican-man -limits-all
 # Input validation: counts, would-hold vs held, requests made.
 condor_status -any -constraint 'MyType == "PelicanSandboxValidation"'
 
-# Shadow hook: requests, caches chosen, checksums, prestages.
+# Shadow hook: requests, answers, caches chosen, checksums, prestages, latency.
 condor_status -any -constraint 'MyType == "PelicanShadowHook"'
+
+# The daemon: version, last advertise, each feature's mode.
+condor_status -any -constraint 'MyType == "PelicanManager"'
 ```
 
-Attribute references: [summary, sandbox, validation and shadow-hook ads](docs/pelican-summary-ad-attributes.md), [limit ads](docs/pelican-limit-ad-attributes.md).
+Attribute references: [summary, sandbox, validation, shadow-hook and manager ads](docs/pelican-summary-ad-attributes.md), [limit ads](docs/pelican-limit-ad-attributes.md).
+
+`pelican-web` serves the same ads as a page for administrators at `/status`; see [docs/WEBSERVER.md](docs/WEBSERVER.md#status-page).
 
 `$(SPOOL)/pelican_info.json` carries the same ClassAd content for local inspection, and `$(SPOOL)/pelican_rate_rules.json` shows the rule set as stored.
 

@@ -47,6 +47,7 @@ func (p *Preparer) Prepare(ctx context.Context, job Job, ep shadowhook.EPInfo) s
 	}
 
 	inputs := hookInputs(job, prober)
+	p.stats.inputs.Add(int64(len(inputs)))
 	hint, source := shadowhook.EPLocationHint(ep, cfg.LocationAttrs)
 	resp.LocationSource = source
 
@@ -233,6 +234,7 @@ func (p *Preparer) Prepare(ctx context.Context, job Job, ep shadowhook.EPInfo) s
 		}
 	}
 	p.stats.cacheMismatches.Add(int64(resp.CacheMismatches))
+	p.stats.checksumsReported.Add(int64(len(resp.Checksums)))
 	if resp.Status == shadowhook.StatusFailed {
 		p.stats.failuresIssued.Add(1)
 		p.infof("shadow hook: failing the start of job %s: %s", job.ID, resp.Message)

@@ -126,10 +126,15 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	arrived := time.Now()
 	s.prep.stats.requests.Add(1)
+	answer := func(code int, resp shadowhook.Response) {
+		writeJSON(w, code, resp)
+		now := time.Now()
+		s.prep.stats.answered(resp.Status, now.Sub(arrived), now)
+	}
 	p, _ := r.Context().Value(peerKey{}).(peer)
 	if !p.ok {
 		s.prep.stats.denied.Add(1)
-		writeJSON(w, http.StatusForbidden, shadowhook.Response{Status: shadowhook.StatusDenied, Message: "peer credentials unavailable"})
+		answer(http.StatusForbidden, shadowhook.Response{Status: shadowhook.StatusDenied, Message: "peer credentials unavailable"})
 		return
 	}
 
@@ -137,7 +142,7 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	// bounds it.
 	var req shadowhook.Request
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, shadowhook.Response{Status: shadowhook.StatusError, Message: "unreadable request"})
+		answer(http.StatusBadRequest, shadowhook.Response{Status: shadowhook.StatusError, Message: "unreadable request"})
 		return
 	}
 
@@ -154,7 +159,7 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 
 	if !s.acquire(ctx, p.uid) {
 		s.prep.stats.budgetExpired.Add(1)
-		writeJSON(w, http.StatusServiceUnavailable, shadowhook.Response{Status: shadowhook.StatusError, Message: "no free slot before the deadline"})
+		answer(http.StatusServiceUnavailable, shadowhook.Response{Status: shadowhook.StatusError, Message: "no free slot before the deadline"})
 		return
 	}
 	defer s.release(p.uid)
@@ -164,19 +169,19 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err != nil:
 		s.logf("shadow hook: looking up job %s: %v", id, err)
-		writeJSON(w, http.StatusServiceUnavailable, shadowhook.Response{Status: shadowhook.StatusError, Message: "job lookup failed"})
+		answer(http.StatusServiceUnavailable, shadowhook.Response{Status: shadowhook.StatusError, Message: "job lookup failed"})
 		return
 	case !ok:
-		writeJSON(w, http.StatusNotFound, shadowhook.Response{Status: shadowhook.StatusUnknownJob, Message: fmt.Sprintf("job %s is not in the queue", id)})
+		answer(http.StatusNotFound, shadowhook.Response{Status: shadowhook.StatusUnknownJob, Message: fmt.Sprintf("job %s is not in the queue", id)})
 		return
 	}
 	if !s.authorized(ctx, p.uid, job) {
 		s.prep.stats.denied.Add(1)
 		s.logf("shadow hook: uid %d may not ask about job %s (owner %s)", p.uid, id, job.Owner)
-		writeJSON(w, http.StatusForbidden, shadowhook.Response{Status: shadowhook.StatusDenied, Message: fmt.Sprintf("job %s is not yours", id)})
+		answer(http.StatusForbidden, shadowhook.Response{Status: shadowhook.StatusDenied, Message: fmt.Sprintf("job %s is not yours", id)})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.prep.Prepare(ctx, job, req.EP))
+	answer(http.StatusOK, s.prep.Prepare(ctx, job, req.EP))
 }
 
 // authorized reports whether uid may ask about job.

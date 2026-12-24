@@ -235,6 +235,9 @@ func (s *Service) buildSandboxValidationAds() []map[string]any {
 	if len(cfg.EnforceUsers) > 0 {
 		ad["ValidationEnforceUsers"] = strings.Join(cfg.EnforceUsers, ",")
 	}
+	if len(st.RecentHolds) > 0 {
+		ad["ValidationRecentHolds"] = recentHoldAds(st.RecentHolds)
+	}
 	for _, state := range []sandboxcheck.State{sandboxcheck.StateOK, sandboxcheck.StateNotFound,
 		sandboxcheck.StateDenied, sandboxcheck.StateError, sandboxcheck.StatePending, sandboxcheck.StateUnknown} {
 		ad["ValidationInputs"+stateAttrSuffix(state)] = st.InputStates[state]
@@ -248,6 +251,30 @@ func ownerCountAds(owners []sandboxcheck.OwnerCount) []map[string]any {
 	out := make([]map[string]any, len(owners))
 	for i, o := range owners {
 		out[i] = map[string]any{"Owner": o.Owner, "Jobs": o.Jobs, "NotFound": o.NotFound, "Denied": o.Denied}
+	}
+	return out
+}
+
+// recentHoldAds renders hold records as nested ads for
+// ValidationRecentHolds.
+func recentHoldAds(holds []sandboxcheck.HoldRecord) []map[string]any {
+	out := make([]map[string]any, 0, len(holds))
+	for _, h := range holds {
+		ids := make([]string, len(h.Jobs))
+		for i, id := range h.Jobs {
+			ids[i] = id.String()
+		}
+		rec := map[string]any{
+			"Time":     h.At.Unix(),
+			"Jobs":     strings.Join(ids, " "),
+			"JobCount": h.JobCount,
+			"Held":     h.Held,
+			"Reason":   h.Reason,
+		}
+		if h.Error != "" {
+			rec["Error"] = h.Error
+		}
+		out = append(out, rec)
 	}
 	return out
 }

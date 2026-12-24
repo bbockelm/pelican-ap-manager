@@ -279,6 +279,9 @@ type Stats struct {
 	ProbesTotal          int64
 	RateLimitedTotal     int64
 	TransientTotal       int64
+	// RecentHolds are the last hold calls, newest first, at most
+	// maxRecentHolds.
+	RecentHolds []HoldRecord
 }
 
 // OwnerCount is one owner's jobs that justify a hold, by reason.
@@ -288,6 +291,25 @@ type OwnerCount struct {
 	NotFound int
 	Denied   int
 }
+
+// HoldRecord is one hold call: the jobs asked for under one reason.
+type HoldRecord struct {
+	At time.Time
+	// Jobs are the jobs asked for, at most maxRecordedJobs of them;
+	// JobCount is how many there were.
+	Jobs     []JobID
+	JobCount int
+	// Held is how many the schedd held.
+	Held   int
+	Reason string
+	// Error is why the call failed; empty when it succeeded.
+	Error string
+}
+
+const (
+	maxRecentHolds  = 20
+	maxRecordedJobs = 20
+)
 
 // Checker validates job inputs. Cycle runs the checks; the query methods and
 // SetConfig/SetSources are safe to call concurrently with it and do not wait
@@ -471,7 +493,21 @@ func (c *Checker) Stats() Stats {
 	for k, v := range c.stats.InputStates {
 		s.InputStates[k] = v
 	}
+	s.RecentHolds = slices.Clone(c.stats.RecentHolds)
 	return s
+}
+
+// recordHold adds a hold call to RecentHolds. Caller holds c.mu.
+func (c *Checker) recordHold(ids []JobID, reason string, held int, err error) {
+	rec := HoldRecord{At: c.now(), JobCount: len(ids), Held: held, Reason: reason,
+		Jobs: slices.Clone(ids[:min(len(ids), maxRecordedJobs)])}
+	if err != nil {
+		rec.Error = err.Error()
+	}
+	c.stats.RecentHolds = append([]HoldRecord{rec}, c.stats.RecentHolds...)
+	if len(c.stats.RecentHolds) > maxRecentHolds {
+		c.stats.RecentHolds = c.stats.RecentHolds[:maxRecentHolds]
+	}
 }
 
 // jobInput pairs a job with one of its inputs.
@@ -1230,6 +1266,9 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, jobs map[JobI
 		}
 		c.infof("sandbox validation: holding job(s) %s: %s", jobList(ids), reason)
 		n, err := c.holder.HoldJobs(ctx, HoldConstraint(targets), reason)
+		c.mu.Lock()
+		c.recordHold(ids, reason, n, err)
+		c.mu.Unlock()
 		if err != nil {
 			c.bump(func(s *Stats) { s.HoldFailuresTotal++ })
 			c.infof("sandbox validation: hold of job(s) %s failed: %v", jobList(ids), err)
