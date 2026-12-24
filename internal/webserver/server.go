@@ -133,6 +133,36 @@ func NewServerWithConfig(config *ServerConfig) (*Server, error) {
 		}
 	}
 
+	mux := newMux(handlers, htcondorHandler, logger)
+
+	// The administrators' status page. Its identity comes from the Unix
+	// socket peer or from the API's own authentication.
+	var api http.Handler
+	if htcondorHandler != nil {
+		api = htcondorHandler
+	}
+	status := newStatusPage(config, htcondorConfig, api, logger)
+	mux.Handle(statuspage.Path, status)
+	mux.Handle(statuspage.Path+"/", status)
+
+	srv := &Server{
+		db:              db,
+		handlers:        handlers,
+		htcondorHandler: htcondorHandler,
+		httpServer:      newHTTPServer(mux, defaultTimeouts),
+		logger:          logger,
+		listenAddr:      listenAddr,
+		socketPath:      socketPath,
+		tlsCert:         tlsCert,
+		tlsKey:          tlsKey,
+		cleanupStop:     make(chan struct{}),
+	}
+
+	return srv, nil
+}
+
+// newMux routes the sandbox API and, when present, the golang-htcondor API.
+func newMux(handlers *Handlers, htcondorHandler *httpserver.Handler, logger *htcondorlogging.Logger) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Mount pelican-specific handlers
@@ -155,39 +185,47 @@ func NewServerWithConfig(config *ServerConfig) (*Server, error) {
 		mux.Handle("/api/", htcondorHandler)
 	}
 
-	// The administrators' status page. Its identity comes from the Unix
-	// socket peer or from the API's own authentication.
-	var api http.Handler
-	if htcondorHandler != nil {
-		api = htcondorHandler
-	}
-	status := newStatusPage(config, htcondorConfig, api, logger)
-	mux.Handle(statuspage.Path, status)
-	mux.Handle(statuspage.Path+"/", status)
+	return mux
+}
 
-	srv := &Server{
-		db:              db,
-		handlers:        handlers,
-		htcondorHandler: htcondorHandler,
-		httpServer: &http.Server{
-			Handler:      mux,
-			ReadTimeout:  30 * time.Second,
-			WriteTimeout: 30 * time.Second,
-			IdleTimeout:  60 * time.Second,
-			// ConnContext injects the connection into request context for Unix socket credential extraction
-			ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-				return context.WithValue(ctx, connContextKey, c)
-			},
+// httpTimeouts are the limits the HTTP server enforces.
+type httpTimeouts struct {
+	// header bounds the TLS handshake and reading a request's headers.
+	header time.Duration
+	// progress bounds each single read of a request body and each single
+	// write of a response (see withProgressDeadlines). There is no limit on a
+	// whole request: a sandbox tarball takes as long as it takes.
+	progress time.Duration
+	// idle bounds how long a kept-alive connection waits for its next request.
+	idle time.Duration
+}
+
+// defaultTimeouts are constants rather than configuration. A peer that makes
+// no progress for a minute has stalled; nothing on a working connection, local
+// socket or LAN, waits that long for a single read or write.
+var defaultTimeouts = httpTimeouts{
+	header:   30 * time.Second,
+	progress: 60 * time.Second,
+	idle:     60 * time.Second,
+}
+
+func newHTTPServer(handler http.Handler, to httpTimeouts) *http.Server {
+	// HTTP/1 only. The progress deadlines are connection deadlines, which is
+	// what they are under HTTP/1; HTTP/2 turns them into per-stream timers
+	// that fire even while the handler is quietly working. The TLS config
+	// never offered h2, so this only makes that explicit.
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	return &http.Server{
+		Handler:           withProgressDeadlines(handler, to.progress),
+		ReadHeaderTimeout: to.header,
+		IdleTimeout:       to.idle,
+		Protocols:         &protocols,
+		// ConnContext injects the connection into request context for Unix socket credential extraction
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			return context.WithValue(ctx, connContextKey, c)
 		},
-		logger:      logger,
-		listenAddr:  listenAddr,
-		socketPath:  socketPath,
-		tlsCert:     tlsCert,
-		tlsKey:      tlsKey,
-		cleanupStop: make(chan struct{}),
 	}
-
-	return srv, nil
 }
 
 func (s *Server) Start(ctx context.Context) error {
