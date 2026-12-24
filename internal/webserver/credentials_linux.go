@@ -36,14 +36,19 @@ func getSocketCredentials(r *http.Request, logger *htcondorlogging.Logger) (int,
 
 	logger.Infof(htcondorlogging.DestinationGeneral, "Got UnixConn, extracting credentials")
 
-	file, err := unixConn.File()
+	// SyscallConn, not File: File().Fd() puts the shared socket into blocking
+	// mode, after which reads ignore deadlines and Close waits on a blocked read.
+	raw, err := unixConn.SyscallConn()
 	if err != nil {
-		logger.Errorf(htcondorlogging.DestinationGeneral, "Failed to get file: %v", err)
+		logger.Errorf(htcondorlogging.DestinationGeneral, "Failed to get raw connection: %v", err)
 		return -1, -1
 	}
-	defer func() { _ = file.Close() }()
-
-	cred, err := syscall.GetsockoptUcred(int(file.Fd()), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	var cred *syscall.Ucred
+	if ctlErr := raw.Control(func(fd uintptr) {
+		cred, err = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	}); ctlErr != nil {
+		err = ctlErr
+	}
 	if err != nil {
 		logger.Errorf(htcondorlogging.DestinationGeneral, "Failed to get credentials: %v", err)
 		return -1, -1

@@ -28,26 +28,35 @@ func getSocketCredentials(r *http.Request, logger *htcondorlogging.Logger) (int,
 		conn = tlsConn.NetConn()
 	}
 
-	if unixConn, ok := conn.(*net.UnixConn); ok {
-		file, err := unixConn.File()
-		if err == nil {
-			defer func() { _ = file.Close() }()
-
-			// macOS uses LOCAL_PEERCRED with the Xucred structure, at level
-			// SOL_LOCAL -- not SOL_SOCKET, which is where Linux keeps
-			// SO_PEERCRED. Asking at the wrong level returns ENOPROTOOPT, so
-			// every peer looked unauthenticated.
-			cred, err := unix.GetsockoptXucred(int(file.Fd()), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
-			if err == nil {
-				if cred.Ngroups > 0 {
-					return int(cred.Uid), int(cred.Groups[0])
-				}
-				// A peer with no supplementary groups still has a uid; the gid
-				// is simply unknown.
-				return int(cred.Uid), -1
-			}
-			logger.Debugf(htcondorlogging.DestinationGeneral, "LOCAL_PEERCRED failed on the sandbox socket: %v", err)
-		}
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return -1, -1
 	}
-	return -1, -1
+	// SyscallConn, not File: File().Fd() puts the shared socket into blocking
+	// mode, after which reads ignore deadlines and Close waits on a blocked read.
+	raw, err := unixConn.SyscallConn()
+	if err != nil {
+		return -1, -1
+	}
+	var cred *unix.Xucred
+	ctlErr := raw.Control(func(fd uintptr) {
+		// macOS uses LOCAL_PEERCRED with the Xucred structure, at level
+		// SOL_LOCAL -- not SOL_SOCKET, which is where Linux keeps
+		// SO_PEERCRED. Asking at the wrong level returns ENOPROTOOPT, so
+		// every peer looked unauthenticated.
+		cred, err = unix.GetsockoptXucred(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
+	})
+	if ctlErr != nil {
+		return -1, -1
+	}
+	if err != nil {
+		logger.Debugf(htcondorlogging.DestinationGeneral, "LOCAL_PEERCRED failed on the sandbox socket: %v", err)
+		return -1, -1
+	}
+	if cred.Ngroups > 0 {
+		return int(cred.Uid), int(cred.Groups[0])
+	}
+	// A peer with no supplementary groups still has a uid; the gid is
+	// simply unknown.
+	return int(cred.Uid), -1
 }
