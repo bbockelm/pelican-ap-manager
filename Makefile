@@ -157,8 +157,9 @@ PKG_VENDOR     ?= HTCondor / PATh
 # Daemons, installed in /usr/sbin. Each also needs an entry in nfpm.yaml.
 PKG_SBIN_CMDS := ./cmd/pelican-man ./cmd/pelican-web
 # Helpers, installed in /usr/libexec/pelican-ap-manager. nfpm.yaml takes the
-# whole directory, so a helper needs only to be listed here.
-PKG_LIBEXEC_CMDS :=
+# whole directory, so a helper needs only to be listed here. The shadow hook
+# is packaged once its source is in the tree.
+PKG_LIBEXEC_CMDS := $(patsubst %/,./%,$(wildcard cmd/pelican-shadow-hook/))
 
 .PHONY: rpm-build rpm
 
