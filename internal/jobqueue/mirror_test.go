@@ -3,6 +3,8 @@ package jobqueue
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -152,3 +154,82 @@ func TestSyncDoesNotAskAPlainScheddClient(t *testing.T) {
 type plainClient struct{ fakeClient }
 
 func (p *plainClient) CanServeJobs() bool { return false } // different signature: not the interface
+
+// logMirror is a mirror over a copy of the job_queue.log fixture name, whose
+// client has no job to offer: any job in the snapshot came from the log.
+func logMirror(t *testing.T, name string) (*Mirror, *fakeClient) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "job_queue.log")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logger, err := htcondorlogging.New(&htcondorlogging.Config{})
+	if err != nil {
+		t.Fatalf("logger: %v", err)
+	}
+	c := &fakeClient{}
+	m, err := NewMirror(path, c, logger)
+	if err != nil {
+		t.Fatalf("NewMirror: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	return m, c
+}
+
+// TestSyncReadsJobsFromTheLog: on an AP without htcondordb the local log is the
+// first source. A job captured from a real schedd must come out of it, with the
+// Owner that only its cluster ad carries.
+func TestSyncReadsJobsFromTheLog(t *testing.T) {
+	m, c := logMirror(t, "real_job_submission.log")
+	if err := m.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if c.queries != 0 {
+		t.Errorf("%d schedd queries; the log has the job", c.queries)
+	}
+	snap := m.Snapshot()
+	if len(snap) != 1 {
+		t.Fatalf("%d jobs from the log, want 1: %+v", len(snap), snap)
+	}
+	j, ok := snap[Key{ClusterID: 1, ProcID: 0}]
+	if !ok {
+		t.Fatalf("job 1.0 missing: %+v", snap)
+	}
+	if j.Owner != "bbockelm" || j.Cmd != "sleep" || j.JobStatus != 5 {
+		t.Errorf("job 1.0 = %+v, want Owner bbockelm (from the cluster ad), Cmd sleep, JobStatus 5", j)
+	}
+}
+
+// TestSyncFillsProcAdsFromTheClusterAd: when the cluster ad holds ClusterId,
+// Owner and the shared submit attributes, every proc gets them, and a proc's
+// own value wins.
+func TestSyncFillsProcAdsFromTheClusterAd(t *testing.T) {
+	m, c := logMirror(t, "cluster_owned.log")
+	if err := m.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if c.queries != 0 {
+		t.Errorf("%d schedd queries; the log has the jobs", c.queries)
+	}
+	snap := m.Snapshot()
+	if len(snap) != 2 {
+		t.Fatalf("%d jobs from the log, want 2 (no header, user or cluster ads): %+v", len(snap), snap)
+	}
+	want := map[Key]string{
+		{ClusterID: 7, ProcID: 0}: "osdf:///ns/alice/input-0.dat",
+		{ClusterID: 7, ProcID: 1}: "osdf:///ns/alice/input-1.dat",
+	}
+	for k, input := range want {
+		j := snap[k]
+		if j.Owner != "alice" || j.QDate != 1784733800 || j.OAuthServicesNeeded != "scitokens" || j.JobStatus != 1 {
+			t.Errorf("job %d.%d = %+v, want the cluster's Owner, QDate and OAuthServicesNeeded", k.ClusterID, k.ProcID, j)
+		}
+		if j.TransferInput != input {
+			t.Errorf("job %d.%d TransferInput = %q, want %q", k.ClusterID, k.ProcID, j.TransferInput, input)
+		}
+	}
+}
