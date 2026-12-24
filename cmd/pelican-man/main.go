@@ -26,8 +26,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bbockelm/cedar/commands"
-	cedarserver "github.com/bbockelm/cedar/server"
 	"github.com/bbockelm/pelican-ap-manager/internal/condor"
 	"github.com/bbockelm/pelican-ap-manager/internal/config"
 	"github.com/bbockelm/pelican-ap-manager/internal/daemon"
@@ -37,6 +35,8 @@ import (
 	"github.com/bbockelm/pelican-ap-manager/internal/state"
 	"github.com/bbockelm/pelican-ap-manager/internal/stats"
 	"github.com/bbockelm/pelican-ap-manager/internal/store"
+	"github.com/htcondor/cedar/commands"
+	cedarserver "github.com/htcondor/cedar/server"
 	htcondor "github.com/htcondor/golang-htcondor"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
 	condordaemon "github.com/htcondor/golang-htcondor/daemon"

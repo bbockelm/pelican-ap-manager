@@ -22,9 +22,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bbockelm/cedar/commands"
-	cedarserver "github.com/bbockelm/cedar/server"
 	"github.com/bbockelm/pelican-ap-manager/internal/webserver"
+	"github.com/htcondor/cedar/commands"
+	cedarserver "github.com/htcondor/cedar/server"
 	htcondor "github.com/htcondor/golang-htcondor"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
 	condordaemon "github.com/htcondor/golang-htcondor/daemon"

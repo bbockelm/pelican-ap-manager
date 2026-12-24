@@ -51,7 +51,6 @@ updates:
         update-types: ["minor", "patch"]
     ignore:
       - dependency-name: "github.com/PelicanPlatform/classad*"
-      - dependency-name: "github.com/bbockelm/cedar"
       - dependency-name: "github.com/htcondor/cedar"
       - dependency-name: "github.com/htcondor/golang-htcondor*"
       - dependency-name: "github.com/htcondor/htcondordb*"

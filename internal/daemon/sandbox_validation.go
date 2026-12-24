@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bbockelm/cedar/security"
 	"github.com/bbockelm/pelican-ap-manager/internal/condor"
 	"github.com/bbockelm/pelican-ap-manager/internal/config"
 	"github.com/bbockelm/pelican-ap-manager/internal/jobqueue"
 	"github.com/bbockelm/pelican-ap-manager/internal/sandboxcheck"
+	"github.com/htcondor/cedar/security"
 	htcondor "github.com/htcondor/golang-htcondor"
 	htcondorlogging "github.com/htcondor/golang-htcondor/logging"
 )
