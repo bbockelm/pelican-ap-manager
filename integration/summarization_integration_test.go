@@ -130,6 +130,7 @@ func TestSummarization(t *testing.T) {
 	var summaryAds []map[string]any
 	var sandboxAds []map[string]any
 	var pairAds []map[string]any
+	var managerAds []map[string]any
 
 	for _, ad := range ads {
 		myType, ok := ad["MyType"].(string)
@@ -147,6 +148,12 @@ func TestSummarization(t *testing.T) {
 			pairAds = append(pairAds, ad)
 		case "PelicanLimit":
 			// PelicanLimit ads are expected, just count them
+		case "PelicanManager":
+			managerAds = append(managerAds, ad)
+		case "PelicanSandboxValidation", "PelicanShadowHook":
+			// Published only when sandbox validation or the shadow hook
+			// is configured; this test configures neither.
+			t.Errorf("%s ad from a daemon without the feature", myType)
 		default:
 			t.Errorf("unexpected MyType: %s", myType)
 		}
@@ -157,6 +164,18 @@ func TestSummarization(t *testing.T) {
 
 	if len(summaryAds) == 0 {
 		t.Fatal("no PelicanSummary ads generated")
+	}
+
+	if len(managerAds) != 1 {
+		t.Fatalf("%d PelicanManager ads, want 1", len(managerAds))
+	}
+	if got := managerAds[0]["ScheddName"]; got != "test-schedd" {
+		t.Errorf("PelicanManager ScheddName = %v, want test-schedd", got)
+	}
+	for attr, want := range map[string]string{"SandboxValidationMode": "off", "ShadowHookMode": "off"} {
+		if got := managerAds[0][attr]; got != want {
+			t.Errorf("PelicanManager %s = %v, want %s", attr, got, want)
+		}
 	}
 
 	// Verify each summary ad has required fields

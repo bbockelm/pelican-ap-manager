@@ -100,7 +100,9 @@ func TestShadowHookAdReportsAnswersAndLatency(t *testing.T) {
 	}
 
 	cancel()
-	<-served
+	if err := <-served; err != nil {
+		t.Errorf("hook API server: %v", err)
+	}
 }
 
 // Before any answer the ad has no latency or last-answer time.
