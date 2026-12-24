@@ -183,7 +183,7 @@ One ad per schedd summarizing input validation.
 | `ValidationProbesTotal` | Integer | 1-byte origin reads since daemon start |
 | `ValidationRateLimitedTotal` | Integer | Checks deferred by the request rate since daemon start |
 | `ValidationTransientErrorsTotal` | Integer | Checks that ended in a transient failure since daemon start |
-| `ValidationRecentHolds` | List of ClassAds | The last 20 hold calls, newest first; absent before the first. Each has `Time` (Unix time), `Jobs` (space-separated job IDs, at most 20), `JobCount` (jobs asked for), `Held` (jobs the schedd held), `Reason` (the hold reason) and, when the call failed, `Error` |
+| `ValidationRecentHolds` | List of ClassAds | The last 20 hold calls, newest first; absent before the first. Each has `Time` (Unix time), `Jobs` (space-separated job IDs, at most 20), `JobCount` (jobs asked for), `Held` (jobs the schedd held), `Reason` (the hold reason) and, when the call failed, `Failure`: `locate-failed` (the schedd could not be located), `denied` (the schedd refused the hold), `nothing-held` (no job matched: they started or changed meanwhile), `timeout`, or `error` (anything else). The error itself is in pelican-man's log |
 
 # PelicanShadowHook ClassAd Attributes
 

@@ -114,7 +114,7 @@
   </div>
   <div class="scroll">
   <table class="sortable" id="holds">
-    <thead><tr><th>Time</th><th>Jobs</th><th>Asked</th><th>Held</th><th>Reason</th><th>Error</th></tr></thead>
+    <thead><tr><th>Time</th><th>Jobs</th><th>Asked</th><th>Held</th><th>Reason</th><th>Failure</th></tr></thead>
     <tbody>
     {{range .Holds}}
       <tr>
@@ -123,7 +123,7 @@
         <td data-sort="{{.JobCount}}">{{.JobCount}}</td>
         <td data-sort="{{.Held}}">{{.Held}}</td>
         <td>{{.Reason}}</td>
-        <td>{{if .Error}}<span class="problem problem-error">{{.Error}}</span>{{end}}</td>
+        <td>{{if .Failure}}<span class="problem problem-error">{{.Failure}}</span>{{end}}</td>
       </tr>
     {{end}}
     </tbody>

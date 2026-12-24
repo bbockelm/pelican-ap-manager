@@ -302,8 +302,9 @@ type HoldRecord struct {
 	// Held is how many the schedd held.
 	Held   int
 	Reason string
-	// Error is why the call failed; empty when it succeeded.
-	Error string
+	// Failure is the category of a failed call (see HoldFailure); empty
+	// when it succeeded. The error's own text goes to the log only.
+	Failure string
 }
 
 const (
@@ -502,7 +503,7 @@ func (c *Checker) recordHold(ids []JobID, reason string, held int, err error) {
 	rec := HoldRecord{At: c.now(), JobCount: len(ids), Held: held, Reason: reason,
 		Jobs: slices.Clone(ids[:min(len(ids), maxRecordedJobs)])}
 	if err != nil {
-		rec.Error = err.Error()
+		rec.Failure = HoldFailure(err)
 	}
 	c.stats.RecentHolds = append([]HoldRecord{rec}, c.stats.RecentHolds...)
 	if len(c.stats.RecentHolds) > maxRecentHolds {
@@ -1296,6 +1297,42 @@ func (c *Checker) hold(ctx context.Context, holdable []JobVerdict, jobs map[JobI
 // example, every job had started running or had its inputs edited
 // meanwhile). The jobs are not retried with the same inputs.
 var ErrNothingHeld = errors.New("no job matched the hold constraint")
+
+// ErrLocateSchedd is returned by a Holder that could not find the schedd.
+var ErrLocateSchedd = errors.New("could not locate the schedd")
+
+// ErrHoldDenied is returned by a Holder when the schedd refused the hold
+// for lack of authorization.
+var ErrHoldDenied = errors.New("the schedd refused the hold")
+
+// Hold failure categories, as HoldFailure reports them.
+const (
+	HoldFailureLocate      = "locate-failed"
+	HoldFailureDenied      = "denied"
+	HoldFailureNothingHeld = "nothing-held"
+	HoldFailureTimeout     = "timeout"
+	HoldFailureError       = "error"
+)
+
+// HoldFailure names the category of a failed hold call from the error's type
+// or sentinel. The category, not the error's text, is what is published:
+// that text can carry what a remote server said.
+func HoldFailure(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrNothingHeld):
+		return HoldFailureNothingHeld
+	case errors.Is(err, ErrHoldDenied):
+		return HoldFailureDenied
+	case errors.Is(err, ErrLocateSchedd):
+		return HoldFailureLocate
+	case errors.Is(err, context.DeadlineExceeded):
+		return HoldFailureTimeout
+	default:
+		return HoldFailureError
+	}
+}
 
 // noteWouldHold counts a would-hold verdict the first time it is seen for a
 // job, and logs it then unless the job is about to be held. A verdict is its

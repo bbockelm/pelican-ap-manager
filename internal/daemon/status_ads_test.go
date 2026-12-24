@@ -3,16 +3,19 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/bbockelm/cedar/security"
 	"github.com/bbockelm/pelican-ap-manager/internal/hookapi"
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
 	"github.com/bbockelm/pelican-ap-manager/internal/sandboxcheck"
 	"github.com/bbockelm/pelican-ap-manager/internal/shadowhook"
+	htcondor "github.com/htcondor/golang-htcondor"
 )
 
 type oneJob map[sandboxcheck.JobID]hookapi.Job
@@ -163,12 +166,13 @@ func TestManagerAd(t *testing.T) {
 	}
 }
 
-// Hold records become nested ads on the PelicanSandboxValidation ad.
+// Hold records become nested ads on the PelicanSandboxValidation ad. A failed
+// call carries its category as Failure.
 func TestRecentHoldAds(t *testing.T) {
 	at := time.Unix(1700000000, 0)
 	got := recentHoldAds([]sandboxcheck.HoldRecord{
 		{At: at, Jobs: []sandboxcheck.JobID{{Cluster: 5, Proc: 1}, {Cluster: 6}}, JobCount: 3, Held: 2, Reason: "pelican-man: gone"},
-		{At: at, Jobs: []sandboxcheck.JobID{{Cluster: 7}}, JobCount: 1, Reason: "pelican-man: gone", Error: "refused"},
+		{At: at, Jobs: []sandboxcheck.JobID{{Cluster: 7}}, JobCount: 1, Reason: "pelican-man: gone", Failure: sandboxcheck.HoldFailureDenied},
 	})
 	if len(got) != 2 {
 		t.Fatalf("%d records", len(got))
@@ -179,10 +183,41 @@ func TestRecentHoldAds(t *testing.T) {
 			t.Errorf("%s = %#v, want %#v", k, got[0][k], v)
 		}
 	}
-	if _, ok := got[0]["Error"]; ok {
-		t.Error("Error set on a successful hold")
+	if _, ok := got[0]["Failure"]; ok {
+		t.Error("Failure set on a successful hold")
 	}
-	if got[1]["Error"] != "refused" {
-		t.Errorf("Error = %#v", got[1]["Error"])
+	if got[1]["Failure"] != sandboxcheck.HoldFailureDenied {
+		t.Errorf("Failure = %#v", got[1]["Failure"])
+	}
+	for _, rec := range got {
+		if _, ok := rec["Error"]; ok {
+			t.Errorf("record carries Error: %#v", rec)
+		}
+	}
+}
+
+// ScheddHolder's errors wrap the sentinel for their category, so a failed
+// hold is published by category rather than by what the schedd said.
+func TestScheddHolderErrorCategories(t *testing.T) {
+	_, err := ScheddHolder{Client: noAdsClient{}}.HoldJobs(context.Background(), "ClusterId == 1", "r")
+	if got := sandboxcheck.HoldFailure(err); got != sandboxcheck.HoldFailureLocate {
+		t.Errorf("locate failure: category %q (%v)", got, err)
+	}
+
+	refused := func(r htcondor.JobActionResults) error { return &htcondor.JobActionRefusedError{Results: &r} }
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nothing matched", refused(htcondor.JobActionResults{}), sandboxcheck.HoldFailureNothingHeld},
+		{"permission denied", refused(htcondor.JobActionResults{TotalJobs: 2, PermissionDenied: 2}), sandboxcheck.HoldFailureDenied},
+		{"already held", refused(htcondor.JobActionResults{TotalJobs: 1, AlreadyDone: 1}), sandboxcheck.HoldFailureError},
+		{"command denied", fmt.Errorf("act: %w", &security.AuthorizationError{ReturnCode: "DENIED", Peer: "<10.0.0.5:9618>"}), sandboxcheck.HoldFailureDenied},
+		{"other", errors.New("connection reset by <10.0.0.5:9618>"), sandboxcheck.HoldFailureError},
+	} {
+		if got := sandboxcheck.HoldFailure(classifyHoldError(tc.err)); got != tc.want {
+			t.Errorf("%s: category %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

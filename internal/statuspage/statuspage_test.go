@@ -110,7 +110,7 @@ func sampleAds(t *testing.T, hostileText string) []*classad.ClassAd {
 				{"Time": at(-5 * time.Minute), "Jobs": "1234.0 1234.1", "JobCount": 2, "Held": 2,
 					"Reason": "pelican-man: input osdf:///ospool/ap1/data/bob/run7.tar does not exist" + hostileText},
 				{"Time": at(-2 * time.Hour), "Jobs": "990.0", "JobCount": 25, "Held": 0,
-					"Reason": "pelican-man: credential cannot read osdf:///ligo/frames/H1.gwf", "Error": "schedd: hold failed: connection timed out" + hostileText},
+					"Reason": "pelican-man: credential cannot read osdf:///ligo/frames/H1.gwf", "Failure": "timeout" + hostileText},
 			},
 		}),
 		mustAd(t, map[string]any{
@@ -169,7 +169,7 @@ func TestPageRendersEverySection(t *testing.T) {
 		"alice @ Nebraska", "120", "no machine ad defines GLIDEIN_ResourceName",
 		// sandbox validation
 		"Idle jobs with Pelican inputs", "431", "Would hold: object not found", "1234.0 1234.1",
-		"990.0 and 24 more", "/chtc/shared/genomes/hg38", "state-not-found", "404 from every origin",
+		"990.0 and 24 more", "timed out", "/chtc/shared/genomes/hg38", "state-not-found", "404 from every origin",
 		// shadow hook
 		"Answers by status", "unknown-job", "2101", "420 ms", "41.7 s", "Checksum lookups failed",
 	} {

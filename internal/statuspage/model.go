@@ -111,7 +111,8 @@ type holdRow struct {
 	JobCount int64
 	Held     int64
 	Reason   string
-	Error    string
+	// Failure describes a failed call's category; empty when it succeeded.
+	Failure string
 }
 
 type hookView struct {
@@ -305,7 +306,7 @@ func holdsFrom(ad *classad.ClassAd, now time.Time) []holdRow {
 			JobCount: integer(rec, "JobCount"),
 			Held:     integer(rec, "Held"),
 			Reason:   str(rec, "Reason"),
-			Error:    str(rec, "Error"),
+			Failure:  holdFailureText(str(rec, "Failure")),
 		}
 		if listed := int64(len(strings.Fields(row.Jobs))); row.JobCount > listed {
 			row.Jobs += fmt.Sprintf(" and %d more", row.JobCount-listed)
@@ -313,6 +314,25 @@ func holdsFrom(ad *classad.ClassAd, now time.Time) []holdRow {
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// holdFailureTexts describe the categories pelican-man publishes for a failed
+// hold call; the error itself is in pelican-man's log.
+var holdFailureTexts = map[string]string{
+	"locate-failed": "could not locate the schedd",
+	"denied":        "the schedd refused the hold",
+	"nothing-held":  "no job matched; they started or changed meanwhile",
+	"timeout":       "timed out",
+	"error":         "failed; see pelican-man's log",
+}
+
+// holdFailureText describes a failure category, or returns it as is when it
+// is not one this page knows.
+func holdFailureText(category string) string {
+	if text, ok := holdFailureTexts[category]; ok {
+		return text
+	}
+	return category
 }
 
 // stateSeverity orders validation states, most severe highest.

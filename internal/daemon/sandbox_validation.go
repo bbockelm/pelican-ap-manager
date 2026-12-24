@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bbockelm/cedar/security"
 	"github.com/bbockelm/pelican-ap-manager/internal/condor"
 	"github.com/bbockelm/pelican-ap-manager/internal/config"
 	"github.com/bbockelm/pelican-ap-manager/internal/jobqueue"
@@ -271,8 +272,8 @@ func recentHoldAds(holds []sandboxcheck.HoldRecord) []map[string]any {
 			"Held":     h.Held,
 			"Reason":   h.Reason,
 		}
-		if h.Error != "" {
-			rec["Error"] = h.Error
+		if h.Failure != "" {
+			rec["Failure"] = h.Failure
 		}
 		out = append(out, rec)
 	}
@@ -311,20 +312,32 @@ type ScheddHolder struct {
 
 // HoldJobs implements sandboxcheck.Holder. The schedd sets HoldReasonCode 1
 // (JobHeldByUser) on holds made with ACT_ON_JOBS; the reason string carries
-// the cause.
+// the cause. Errors wrap the sandboxcheck sentinel for their category.
 func (h ScheddHolder) HoldJobs(ctx context.Context, constraint, reason string) (int, error) {
 	schedd, err := h.Client.LocateSchedd(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("locating schedd: %w", err)
+		return 0, fmt.Errorf("%w: %w", sandboxcheck.ErrLocateSchedd, err)
 	}
 	res, err := schedd.HoldJobs(ctx, constraint, reason)
 	if err != nil {
-		if errors.Is(err, htcondor.ErrNoJobsMatched) {
-			return 0, fmt.Errorf("%w: %v", sandboxcheck.ErrNothingHeld, err)
-		}
-		return 0, err
+		return 0, classifyHoldError(err)
 	}
 	return res.Success, nil
+}
+
+// classifyHoldError wraps a failed hold's error in the sandboxcheck sentinel
+// for its category.
+func classifyHoldError(err error) error {
+	var refused *htcondor.JobActionRefusedError
+	var authz *security.AuthorizationError
+	switch {
+	case errors.Is(err, htcondor.ErrNoJobsMatched):
+		return fmt.Errorf("%w: %w", sandboxcheck.ErrNothingHeld, err)
+	case errors.As(err, &refused) && refused.Results != nil && refused.Results.PermissionDenied > 0,
+		errors.As(err, &authz) && authz.ReturnCode == "DENIED", htcondor.IsDaemonFallbackRefused(err):
+		return fmt.Errorf("%w: %w", sandboxcheck.ErrHoldDenied, err)
+	}
+	return err
 }
 
 // CheckerLogger adapts the daemon log for the checker.
