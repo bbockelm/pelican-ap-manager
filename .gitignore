@@ -13,3 +13,6 @@ internal/condor/testdata/redaction_dict.json
 /reference/
 # Output of `make run-ap40`: multi-hundred-megabyte state dumps.
 /artifacts/ap40_run/
+
+# Output of `make rpm`: the payload staged for nfpm.
+/packaging/staging/

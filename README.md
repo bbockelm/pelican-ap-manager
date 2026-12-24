@@ -11,6 +11,18 @@ They are separate binaries so `pelican-man` does not link the web stack (OAuth2/
 
 ## Install
 
+### RPM
+
+Each release carries an RPM for x86_64 and aarch64 on the [releases page](https://github.com/bbockelm/pelican-ap-manager/releases). It requires the `condor` package:
+
+```bash
+dnf install ./pelican-ap-manager-<version>-1.x86_64.rpm
+```
+
+It installs `pelican-man` and `pelican-web` in `/usr/sbin` and the configuration in `/etc/condor/config.d/99-pelican-manager.conf`. That file starts nothing: uncomment its `DAEMON_LIST` and `DC_DAEMON_LIST` lines, then run `condor_reconfig; condor_restart -daemon MASTER`.
+
+### Tarball
+
 Download the archive for your platform from the [releases page](https://github.com/bbockelm/pelican-ap-manager/releases) and unpack it over `/usr`:
 
 ```bash
@@ -26,7 +38,7 @@ pelican-man -version
 pelican-web -version
 ```
 
-The archive deliberately does **not** install anything into `/etc/condor/config.d`: dropping a file there would start both daemons on your next `condor_reconfig`, which is your decision rather than the tarball's. Copy the example when you are ready:
+The archive does not install anything into `/etc/condor/config.d`. Copy the example there, then uncomment its `DAEMON_LIST` and `DC_DAEMON_LIST` lines when you are ready to start the daemons:
 
 ```bash
 cp /usr/share/doc/pelican-ap-manager/99-pelican-manager.conf /etc/condor/config.d/

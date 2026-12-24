@@ -22,6 +22,21 @@ updates:
       - dependencies
       - github-actions
 
+  # The CI tool pins in .github/tools (nfpm). See .github/tools/README.md.
+  - package-ecosystem: gomod
+    directory: "/.github/tools"
+    schedule:
+      interval: weekly
+    groups:
+      ci-tools:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "ci"
+    labels:
+      - dependencies
+      - go
+
   # Go modules, except the modules developed alongside this repo (classad,
   # htcondordb, golang-htcondor, cedar): those are bumped as a set, by hand,
   # when a matching change lands on both sides, so they are ignored here.

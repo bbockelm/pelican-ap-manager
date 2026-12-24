@@ -86,6 +86,30 @@ jobs:
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
           echo "Built archives:"; ls -l dist
 
+      # One RPM per Linux architecture alongside the tarballs. `make rpm`
+      # cross-builds the packaged binaries and nfpm turns the staging tree into
+      # the package.
+      - name: Install nfpm (version pinned in .github/tools)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          (cd .github/tools && GOWORK=off go build -o "$RUNNER_TEMP/bin/nfpm" github.com/goreleaser/nfpm/v2/cmd/nfpm)
+
+      - name: Build RPMs (amd64, arm64)
+        env:
+          GOPRIVATE: github.com/bbockelm,github.com/PelicanPlatform
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          case "${GITHUB_REF}" in
+            refs/tags/*) ;;
+            *) version="$(git describe --tags --always --dirty 2>/dev/null || echo dev)" ;;
+          esac
+          for arch in amd64 arm64; do
+            make rpm NFPM="$RUNNER_TEMP/bin/nfpm" PKG_ARCH="${arch}" VERSION="${version}"
+          done
+          (cd dist && sha256sum *.rpm >> SHA256SUMS.txt)
+          ls -l dist/*.rpm
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -103,7 +127,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          assets=(dist/*.tar.gz dist/SHA256SUMS.txt)
+          assets=(dist/*.tar.gz dist/*.rpm dist/SHA256SUMS.txt)
           # Idempotent: attach to an existing release (e.g. one created by hand or a
           # re-run) instead of failing; otherwise create it. --clobber replaces assets
           # so re-runs are safe.
