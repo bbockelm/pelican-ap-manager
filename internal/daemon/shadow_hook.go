@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/bbockelm/pelican-ap-manager/internal/accounts"
 	"github.com/bbockelm/pelican-ap-manager/internal/condor"
 	"github.com/bbockelm/pelican-ap-manager/internal/config"
 	"github.com/bbockelm/pelican-ap-manager/internal/hookapi"
 	"github.com/bbockelm/pelican-ap-manager/internal/jobqueue"
 	"github.com/bbockelm/pelican-ap-manager/internal/sandboxcheck"
 	"github.com/bbockelm/pelican-ap-manager/internal/shadowhook"
-	"github.com/htcondor/golang-htcondor/droppriv"
 )
 
 // StartShadowHook serves the shadow-hook API on its socket until ctx ends.
@@ -24,7 +24,7 @@ func (s *Service) StartShadowHook(ctx context.Context, hc hookapi.Config, sv con
 	}
 	prober, creds := sandboxSources(sv)
 	prep := hookapi.NewPreparer(ctx, hc, prober, creds, s.jobVerdict, CheckerLogger{Log: s.logger})
-	srv := hookapi.NewServer(prep, ShadowHookJobs{Mirror: s.jobs, Client: s.condor}, lookupUID, CheckerLogger{Log: s.logger})
+	srv := hookapi.NewServer(prep, ShadowHookJobs{Mirror: s.jobs, Client: s.condor}, accounts.LookupUID, CheckerLogger{Log: s.logger})
 	s.ruleMu.Lock()
 	s.shadowHook = prep
 	s.shadowHookSocket = hc.Socket
@@ -67,14 +67,6 @@ func (s *Service) jobVerdict(id sandboxcheck.JobID) (sandboxcheck.JobVerdict, bo
 		return c.LastIdleVerdict(id)
 	}
 	return sandboxcheck.JobVerdict{}, false
-}
-
-func lookupUID(ctx context.Context, name string) (int, error) {
-	info, err := droppriv.LookupUser(ctx, name)
-	if err != nil {
-		return -1, err
-	}
-	return int(info.UID), nil
 }
 
 // ShadowHookJobs finds jobs for the hook API: in the job mirror, else with a

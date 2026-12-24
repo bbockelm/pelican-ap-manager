@@ -19,9 +19,17 @@ import (
 	"github.com/bbockelm/pelican-ap-manager/internal/statuspage"
 )
 
+// condorConfig loads text as pelican-web does: from a file, for the
+// PELICAN_WEB subsystem. Nothing else is read; the account the schedd runs
+// as is left out unless text says otherwise.
 func condorConfig(t *testing.T, text string) *htcondorconfig.Config {
 	t.Helper()
-	cfg, err := htcondorconfig.NewFromReaderWithOptions(strings.NewReader(text), htcondorconfig.ConfigOptions{Subsystem: "PELICAN_WEB"})
+	path := filepath.Join(t.TempDir(), "condor_config")
+	text = "LOCAL_CONFIG_FILE =\nLOCAL_CONFIG_DIR =\nPERSONAL_CONDOR_IS_SUPER_USER = false\n" + text
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := htcondorconfig.NewWithOptions(htcondorconfig.ConfigOptions{Subsystem: "PELICAN_WEB", ConfigFile: path})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,6 +98,26 @@ func TestStatusPageUnixSocketPeer(t *testing.T) {
 	refused := serveStatusOnSocket(t, condorConfig(t, "QUEUE_SUPER_USERS = root, condor\n"))
 	if code, body := getStatus(t, refused); code != http.StatusForbidden || strings.Contains(body, "pelican-man status") {
 		t.Errorf("a local user not in QUEUE_SUPER_USERS got %d", code)
+	}
+}
+
+// QUEUE_SUPER_USERS is read as the schedd reads it: a SCHEDD. value counts,
+// a PELICAN_WEB. value does not.
+func TestStatusPageReadsTheScheddsSuperUsers(t *testing.T) {
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if me.Username == "root" {
+		t.Skip("root is in every QUEUE_SUPER_USERS here")
+	}
+	local := serveStatusOnSocket(t, condorConfig(t, fmt.Sprintf("QUEUE_SUPER_USERS = root\nPELICAN_WEB.QUEUE_SUPER_USERS = root, %s\n", me.Username)))
+	if code, _ := getStatus(t, local); code != http.StatusForbidden {
+		t.Errorf("PELICAN_WEB.QUEUE_SUPER_USERS admitted its user: %d", code)
+	}
+	schedd := serveStatusOnSocket(t, condorConfig(t, fmt.Sprintf("QUEUE_SUPER_USERS = root\nSCHEDD.QUEUE_SUPER_USERS = root, %s\n", me.Username)))
+	if code, _ := getStatus(t, schedd); code != http.StatusOK {
+		t.Errorf("SCHEDD.QUEUE_SUPER_USERS did not admit its user: %d", code)
 	}
 }
 

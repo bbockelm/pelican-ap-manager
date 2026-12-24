@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/PelicanPlatform/classad/classad"
-	condorconfig "github.com/htcondor/golang-htcondor/config"
 )
 
 // fakeSource answers with fixed ads, filtered by MyType the way the page's
@@ -139,8 +138,8 @@ func adminConfig(src AdSource) Config {
 	return Config{
 		Source:     src,
 		ScheddName: "ap1.example",
-		Identify:   func(*http.Request) (string, bool) { return "admin", true },
-		SuperUsers: func() []string { return []string{"root", "admin"} },
+		Identify:   func(*http.Request) (Caller, bool) { return Caller{Name: "admin", UID: -1}, true },
+		SuperUsers: func() SuperUserList { return SuperUserList{Entries: []string{"root", "admin"}, CondorUID: -1} },
 		Now:        func() time.Time { return testNow },
 	}
 }
@@ -281,26 +280,33 @@ func TestStaticFiles(t *testing.T) {
 	}
 }
 
+// named identifies every request as name.
+func named(name string, ok bool) Identifier {
+	return func(*http.Request) (Caller, bool) { return Caller{Name: name, UID: -1}, ok }
+}
+
 func TestAuthorization(t *testing.T) {
 	cases := []struct {
 		name     string
 		identify Identifier
 		want     int
 	}{
-		{"unauthenticated", func(*http.Request) (string, bool) { return "", false }, http.StatusUnauthorized},
-		{"empty identity", func(*http.Request) (string, bool) { return "", true }, http.StatusUnauthorized},
+		{"unauthenticated", named("", false), http.StatusUnauthorized},
+		{"empty identity", named("", true), http.StatusUnauthorized},
 		{"no identifier", nil, http.StatusUnauthorized},
-		{"not a super user", func(*http.Request) (string, bool) { return "bob", true }, http.StatusForbidden},
-		{"domain must match", func(*http.Request) (string, bool) { return "admin@elsewhere.org", true }, http.StatusForbidden},
-		{"super user", func(*http.Request) (string, bool) { return "admin", true }, http.StatusOK},
-		{"qualified super user", func(*http.Request) (string, bool) { return "admin@example.org", true }, http.StatusOK},
+		{"not a super user", named("bob", true), http.StatusForbidden},
+		{"domain must match", named("admin@elsewhere.org", true), http.StatusForbidden},
+		{"super user", named("admin", true), http.StatusOK},
+		{"qualified super user", named("admin@example.org", true), http.StatusOK},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &fakeSource{ads: sampleAds(t, "")}
 			cfg := adminConfig(src)
 			cfg.Identify = tc.identify
-			cfg.SuperUsers = func() []string { return qualify("root, admin", "example.org") }
+			cfg.SuperUsers = func() SuperUserList {
+				return SuperUserList{Entries: []string{"root", "admin"}, UIDDomain: "example.org", CondorUID: -1}
+			}
 			h := New(cfg)
 			for _, path := range []string{Path, Path + "/static/status.js"} {
 				resp, body := get(t, h, path)
@@ -315,25 +321,6 @@ func TestAuthorization(t *testing.T) {
 				t.Error("a refused request queried the collector")
 			}
 		})
-	}
-}
-
-func TestSuperUsersFromConfig(t *testing.T) {
-	read := func(text string) []string {
-		cfg, err := condorconfig.NewFromReaderWithOptions(strings.NewReader(text), condorconfig.ConfigOptions{Subsystem: "PELICAN_WEB"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return SuperUsers(cfg)
-	}
-	if got := strings.Join(read("UID_DOMAIN = example.org\n"), ","); got != "root,root@example.org,condor,condor@example.org" {
-		t.Errorf("default: %s", got)
-	}
-	if got := strings.Join(read("QUEUE_SUPER_USERS = alice, bob@other.org\nUID_DOMAIN = example.org\n"), ","); got != "alice,alice@example.org,bob@other.org" {
-		t.Errorf("configured: %s", got)
-	}
-	if got := strings.Join(read("QUEUE_SUPER_USERS = alice\nSCHEDD.QUEUE_SUPER_USERS = carol\nUID_DOMAIN = example.org\n"), ","); got != "carol,carol@example.org" {
-		t.Errorf("schedd-scoped: %s", got)
 	}
 }
 

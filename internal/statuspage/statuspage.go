@@ -42,7 +42,7 @@ type AdSource interface {
 
 // Identifier names the authenticated caller of a request; ok is false when
 // the request carries no identity.
-type Identifier func(r *http.Request) (user string, ok bool)
+type Identifier func(r *http.Request) (caller Caller, ok bool)
 
 // Config wires the page.
 type Config struct {
@@ -51,8 +51,12 @@ type Config struct {
 	// access point's schedd: the value pelican-man publishes as ScheddName.
 	ScheddName string
 	Identify   Identifier
-	// SuperUsers returns the identities that may see the page.
-	SuperUsers func() []string
+	// SuperUsers returns the schedd's QUEUE_SUPER_USERS: who may see the
+	// page.
+	SuperUsers func() SuperUserList
+	// Accounts resolves local accounts for SuperUsers' entries; nil
+	// matches by name only.
+	Accounts Accounts
 	// Logf receives refusals and query failures; may be nil.
 	Logf func(format string, args ...any)
 	// Now is replaced in tests.
@@ -116,24 +120,28 @@ func setSecurityHeaders(w http.ResponseWriter) {
 // authorize refuses a caller without an identity (401) or with one that is
 // not a queue super user (403).
 func (h *Handler) authorize(w http.ResponseWriter, r *http.Request) bool {
-	var user string
+	caller := Caller{UID: -1}
 	var ok bool
 	if h.cfg.Identify != nil {
-		user, ok = h.cfg.Identify(r)
+		caller, ok = h.cfg.Identify(r)
 	}
-	if !ok || user == "" {
+	if !ok || (caller.Name == "" && caller.UID < 0) {
 		h.logf("status page: refused an unauthenticated request from %s", r.RemoteAddr)
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "Authentication required.", http.StatusUnauthorized)
 		return false
 	}
-	var supers []string
+	supers := SuperUserList{CondorUID: -1}
 	if h.cfg.SuperUsers != nil {
 		supers = h.cfg.SuperUsers()
 	}
-	if !isSuperUser(user, supers) {
-		h.logf("status page: refused %s, who is not in QUEUE_SUPER_USERS", user)
-		http.Error(w, fmt.Sprintf("%s is not in QUEUE_SUPER_USERS.", user), http.StatusForbidden)
+	if !supers.Contains(r.Context(), caller, h.cfg.Accounts) {
+		who := caller.Name
+		if who == "" {
+			who = fmt.Sprintf("uid %d", caller.UID)
+		}
+		h.logf("status page: refused %s, who is not in QUEUE_SUPER_USERS", who)
+		http.Error(w, fmt.Sprintf("%s is not in QUEUE_SUPER_USERS.", who), http.StatusForbidden)
 		return false
 	}
 	return true
