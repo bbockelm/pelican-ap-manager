@@ -20,6 +20,7 @@ Without `PELICAN_WEB` running, Pelican transfer plugins cannot register sandboxe
 - **Sandbox Extraction**: Extracts output tarballs to appropriate filesystem locations
 - **Privilege Dropping**: When running as root, automatically drops privileges using droppriv manager for secure file operations
 - **Dual Authentication**: Supports both Unix socket UID/GID authentication and bearer token authentication
+- **Registration by the job's account**: A sandbox is registered only on the Unix socket, by the job's own account, root, or the account `pelican-web` runs as
 - **Database Persistence**: SQLite database stores job registrations and authentication tokens
 
 ## Configuration
@@ -30,7 +31,7 @@ The web server is configured via HTCondor configuration macros:
 # Option 1: Unix domain socket (recommended for local access with UID/GID authentication)
 PELICAN_REGISTRATION_SOCKET = $(SPOOL)/pelican_manager.sock
 
-# Option 2: TCP/HTTP listen address (requires bearer token authentication)
+# Option 2: TCP/HTTP listen address (bearer tokens only; registration is refused)
 PELICAN_MANAGER_WEB_LISTEN_ADDRESS = :8080
 
 # Optional: TLS certificate and key paths (for TCP mode)
@@ -62,6 +63,8 @@ When pelican-man is started as root:
 
 Register a new job and receive authentication credentials and sandbox URLs.
 
+Registration is served only on the Unix socket. The caller is identified by its peer credentials, and the job's account — `OsUser`, or `Owner` when `OsUser` is empty — must be the caller's own. Root and the account `pelican-web` runs as may register a job for any account. When `pelican-web` does not run as root it cannot switch accounts, so it registers only jobs of its own account. A TCP connection carries no caller identity, so registration over TCP is refused with 403.
+
 **Request Body** (Job ClassAd in JSON format):
 ```json
 {
@@ -88,6 +91,10 @@ Register a new job and receive authentication credentials and sandbox URLs.
 
 The token is used as a bearer token for subsequent requests. If using Unix sockets, UID/GID authentication is also supported.
 
+**Errors:**
+- Status: 403 Forbidden (not a Unix socket connection, or the job's account is not the caller's)
+- Status: 400 Bad Request (invalid JSON)
+
 ### GET /sandboxes/{JOBID}/input
 
 Download the input sandbox for a job as a gzipped tarball. The tarball is created from the job's ClassAd using `sandbox.CreateInputSandboxTar()`.
@@ -109,6 +116,7 @@ Download the input sandbox for a job as a gzipped tarball. The tarball is create
 - Content-Type: `application/x-tar`
 - Status: 200 OK with gzipped tarball
 - Status: 401 Unauthorized (invalid or expired token, or UID mismatch)
+- Status: 403 Forbidden (the registration's account is no longer allowed to its registrant)
 - Status: 500 Internal Server Error (if sandbox creation fails)
 
 ### PUT /sandboxes/{JOBID}/output
@@ -135,6 +143,7 @@ Upload the output sandbox for a job as a gzipped tarball. The tarball is extract
 **Response:**
 - Status: 200 OK (success)
 - Status: 401 Unauthorized (invalid or expired token, or UID mismatch)
+- Status: 403 Forbidden (the registration's account is no longer allowed to its registrant)
 - Status: 400 Bad Request (invalid gzip data)
 - Status: 500 Internal Server Error (extraction failed)
 
@@ -146,12 +155,15 @@ Upload the output sandbox for a job as a gzipped tarball. The tarball is extract
 - Tokens expire after 24 hours
 - Expired tokens older than 7 days are automatically cleaned up
 - Bearer token authentication is required for all sandbox operations over TCP
+- Tokens are issued only on the Unix socket; TCP serves sandboxes for tokens issued there
 
 ### UID/GID Authentication (Unix socket mode)
 - On Linux: Uses SO_PEERCRED to retrieve peer process credentials
-- On macOS: Placeholder implementation (returns -1, -1)
-- Job registrations store the owner UID/GID
-- Sandbox access validates that the requesting UID matches the job owner UID
+- On macOS: Uses LOCAL_PEERCRED
+- Job registrations store the registering process's UID/GID
+- The job's account (`OsUser`, else `Owner`) must resolve to the registering UID, unless that UID is root or the account `pelican-web` runs as
+- Every sandbox download and upload checks the stored registration again by the same rule
+- Sandbox access by UID validates that the requesting UID matches the registering UID
 - No bearer token required when UID/GID authentication succeeds
 
 ### Privilege Management
@@ -222,7 +234,6 @@ Uses `github.com/htcondor/golang-htcondor/sandbox.ExtractOutputSandbox()`:
 ## Future Enhancements
 
 - Support for golang-htcondor/httpserver Handler interface
-- Full macOS UID/GID authentication support via LOCAL_PEERCRED
 - Streaming support for very large sandboxes
 - Compression level configuration
 - Rate limiting for API endpoints
