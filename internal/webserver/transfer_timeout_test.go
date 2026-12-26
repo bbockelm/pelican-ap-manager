@@ -63,7 +63,7 @@ func sandboxTestServer(t *testing.T, inputSize int, progress time.Duration) (*ht
 	user := getTestUsername(t)
 	jobAd := fmt.Sprintf(`[ ClusterId = 1; ProcId = 0; Iwd = %q; Owner = %q; OsUser = %q; TransferExecutable = false; TransferInput = "big.bin"; TransferOutput = "job.out" ]`,
 		iwd, user, user)
-	token, _, err := db.RegisterJob("1.0", jobAd, user, 1000, 1000)
+	token, _, err := db.RegisterJob("1.0", jobAd, user, os.Geteuid(), os.Getegid())
 	if err != nil {
 		t.Fatalf("RegisterJob: %v", err)
 	}
