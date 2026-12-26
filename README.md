@@ -495,7 +495,7 @@ All settings come from HTCondor configuration macros, resolved the same way `con
 | Macro | Default | Meaning |
 |---|---|---|
 | `PELICAN_MANAGER_ENFORCEMENT_MODE` | `enforcing` | `enforcing` installs static and dynamic rules; `observing` installs only static. |
-| `PELICAN_MANAGER_RATE_RULES` | — | Comma-separated list of static rule names. |
+| `PELICAN_MANAGER_RATE_RULES` | — | List of static rule names, separated by commas or spaces. |
 | `PELICAN_MANAGER_RATE_RULE_<NAME>` | — | The body of one rule (see syntax above). |
 | `PELICAN_MANAGER_RULE_STORE_PATH` | `$(SPOOL)/pelican_rate_rules.json` | JSON rule store. |
 | `PELICAN_MANAGER_RULE_DB_ADDRESS` | — | htcondordb address (`auto`, an address-file path, or `host:port`); overrides the JSON store. |

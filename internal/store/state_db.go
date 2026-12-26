@@ -11,11 +11,11 @@ import (
 
 	"github.com/PelicanPlatform/classad/classad"
 	"github.com/PelicanPlatform/classad/dbrpc"
-	cedarclient "github.com/bbockelm/cedar/client"
-	"github.com/bbockelm/cedar/security"
 	"github.com/bbockelm/pelican-ap-manager/internal/control"
 	"github.com/bbockelm/pelican-ap-manager/internal/dbaddr"
 	"github.com/bbockelm/pelican-ap-manager/internal/state"
+	cedarclient "github.com/htcondor/cedar/client"
+	"github.com/htcondor/cedar/security"
 	htcondor "github.com/htcondor/golang-htcondor"
 	"github.com/htcondor/golang-htcondor/config"
 	"github.com/htcondor/htcondordb/command"

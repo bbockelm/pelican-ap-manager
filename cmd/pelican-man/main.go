@@ -26,8 +26,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bbockelm/cedar/commands"
-	cedarserver "github.com/bbockelm/cedar/server"
 	"github.com/bbockelm/pelican-ap-manager/internal/condor"
 	"github.com/bbockelm/pelican-ap-manager/internal/config"
 	"github.com/bbockelm/pelican-ap-manager/internal/daemon"
@@ -37,6 +35,8 @@ import (
 	"github.com/bbockelm/pelican-ap-manager/internal/state"
 	"github.com/bbockelm/pelican-ap-manager/internal/stats"
 	"github.com/bbockelm/pelican-ap-manager/internal/store"
+	"github.com/htcondor/cedar/commands"
+	cedarserver "github.com/htcondor/cedar/server"
 	htcondor "github.com/htcondor/golang-htcondor"
 	condorconfig "github.com/htcondor/golang-htcondor/config"
 	condordaemon "github.com/htcondor/golang-htcondor/daemon"
@@ -75,7 +75,7 @@ func run() error {
 	// condor_master passes these to every daemon it starts; flag.Parse would
 	// reject them otherwise. -local-name additionally scopes config lookups.
 	localName := flag.String("local-name", "", "HTCondor subsystem local-name; passed by condor_master")
-	_ = flag.String("sock", "", "HTCondor shared-port endpoint name; accepted for compatibility (fd inherited via CONDOR_INHERIT)")
+	sock := flag.String("sock", "", "HTCondor shared-port endpoint name; passed by condor_master")
 	flag.Parse()
 
 	if *showVersion {
@@ -108,6 +108,7 @@ func run() error {
 	d, err := condordaemon.New(condordaemon.Options{
 		Subsys:    subsystem,
 		LocalName: *localName,
+		Sock:      *sock,
 		Config:    condorCfg,
 	})
 	if err != nil {
