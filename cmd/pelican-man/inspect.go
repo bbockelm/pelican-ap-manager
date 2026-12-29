@@ -130,9 +130,14 @@ func reportLimits(ctx context.Context, condorCfg *condorconfig.Config, w io.Writ
 
 	sort.Slice(limits, func(i, j int) bool { return limits[i].Name < limits[j].Name })
 
+	// The schedd records when it last discarded a match because of a limit,
+	// but not when it last skipped a job; pelican-man notes that itself, from
+	// the skip count growing between its polls, and publishes it.
+	status, statusErr := readInfoStatus(cfg.InfoPath)
+
 	out.printf("Startup limits in schedd %s:\n\n", schedd.Name())
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAME\tRATE\tALLOWED\tSKIPPED\tLAST HIT\tEXPIRES\tEXPRESSION")
+	_, _ = fmt.Fprintln(tw, "NAME\tRATE\tALLOWED\tSKIPPED\tLAST SKIP\tLAST IGNORED\tEXPIRES\tEXPRESSION")
 	for _, l := range limits {
 		window := time.Duration(l.RateWindow) * time.Second
 		rate := fmt.Sprintf("%d/%s", l.RateCount, window)
@@ -140,17 +145,20 @@ func reportLimits(ctx context.Context, condorCfg *condorconfig.Config, w io.Writ
 			// A zero rate counts matching starts without blocking any.
 			rate = "monitor only"
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\n",
 			nameOrUUID(l.Name, l.UUID), rate, l.JobsAllowed, l.JobsSkipped,
+			lastSkipText(l.JobsSkipped, status.lastHit, l.UUID),
 			relativeTime(l.LastIgnored), untilTime(l.ExpiresAt), truncate(l.Expression, 60))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 
-	out.printf("\nSKIPPED counts jobs this limit held back. LAST HIT is when it last did so.\n")
+	out.printf("\nSKIPPED counts the times this limit held a job back. LAST SKIP is when pelican-man last saw\n")
+	out.printf("that count grow; it checks once a cycle, and shows - for a limit it does not track.\n")
+	out.printf("LAST IGNORED is when the schedd last discarded a negotiator match because of the limit.\n")
 	out.printf("pelican-man requests a %s lease and renews at two thirds of the lease the schedd grants.\n", cfg.LimitLease)
-	if status, err := readInfoStatus(cfg.InfoPath); err == nil {
+	if statusErr == nil {
 		for _, w := range status.leaseWarnings {
 			out.printf("Lease: %s\n", w)
 		}
@@ -300,6 +308,10 @@ func reportSiteWarnings(ctx context.Context, out *report, cfg *config.Config, ru
 type infoStatus struct {
 	// static is each static rule's ad, by rule name.
 	static map[string]staticAdStatus
+	// lastHit is when pelican-man last saw each limit hold a job back, by
+	// the limit's UUID, from the static (StaticLimitLastHit) and per-pair
+	// (ControlLimitLastHit) ads.
+	lastHit map[string]int64
 	// leaseWarnings are the distinct StaticLimitLeaseWarning values.
 	leaseWarnings []string
 }
@@ -314,7 +326,7 @@ type staticAdStatus struct {
 
 // readInfoStatus reads the daemon's info file for its static limit ads.
 func readInfoStatus(path string) (infoStatus, error) {
-	st := infoStatus{static: map[string]staticAdStatus{}}
+	st := infoStatus{static: map[string]staticAdStatus{}, lastHit: map[string]int64{}}
 	if path == "" {
 		return st, fmt.Errorf("PELICAN_MANAGER_INFO_PATH is not set")
 	}
@@ -328,6 +340,16 @@ func readInfoStatus(path string) (infoStatus, error) {
 	}
 	seen := map[string]bool{}
 	for _, ad := range ads {
+		for _, attrs := range [][2]string{
+			{"StaticLimitUUID", "StaticLimitLastHit"},
+			{"ControlLimitUUID", "ControlLimitLastHit"},
+		} {
+			uuid, _ := ad[attrs[0]].(string)
+			hit, _ := ad[attrs[1]].(float64)
+			if uuid != "" && hit > 0 {
+				st.lastHit[uuid] = int64(hit)
+			}
+		}
 		if ad["MyType"] != "PelicanLimit" || ad["Origin"] != string(ratelimit.OriginStatic) {
 			continue
 		}
@@ -413,6 +435,19 @@ func nameOrUUID(name, uuid string) string {
 		return name
 	}
 	return uuid
+}
+
+// lastSkipText renders when pelican-man last saw a limit hold a job back:
+// never for a limit that has skipped nothing, - for one it does not track.
+func lastSkipText(skipped int64, lastHit map[string]int64, uuid string) string {
+	if skipped == 0 {
+		return "never"
+	}
+	hit, ok := lastHit[uuid]
+	if !ok {
+		return "-"
+	}
+	return relativeTime(hit)
 }
 
 func relativeTime(unix int64) string {

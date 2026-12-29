@@ -132,11 +132,13 @@ pelican-man -limits
 $ pelican-man -limits
 Startup limits in schedd submit-1@ap.example.org:
 
-NAME                       RATE     ALLOWED  SKIPPED  LAST HIT   EXPRESSION
-pelican_static_ligo_ucsd   20/1m0s  431      12       3m14s ago  (MY.Owner =?= "ligo" && TARGET.GLIDEIN_ResourceName =?= "…
-pelican_static_psu_all     5/2m0s   88       0        never      (TARGET.GLIDEIN_ResourceName =?= "PSU-LIGO")
+NAME                       RATE     ALLOWED  SKIPPED  LAST SKIP  LAST IGNORED  EXPIRES      EXPRESSION
+pelican_static_ligo_ucsd   20/1m0s  431      12       1m02s ago  3m14s ago     in 5h12m3s   (MY.Owner =?= "ligo" && TARGET.GLIDEIN_ResourceName =?= "…
+pelican_static_psu_all     5/2m0s   88       0        never      never         in 5h12m3s   (TARGET.GLIDEIN_ResourceName =?= "PSU-LIGO")
 
-SKIPPED counts jobs this limit held back. LAST HIT is when it last did so.
+SKIPPED counts the times this limit held a job back. LAST SKIP is when pelican-man last saw
+that count grow; it checks once a cycle, and shows - for a limit it does not track.
+LAST IGNORED is when the schedd last discarded a negotiator match because of the limit.
 
 Expressions, as the schedd evaluates them (MY is the job, TARGET the matched machine):
   pelican_static_ligo_ucsd
@@ -651,7 +653,7 @@ Check `DC_DAEMON_LIST` includes it, and read the daemon's own account of how it 
 The lease is not being renewed. Renewal runs on its own timer at two thirds of the lease, independent of the poll and advertise intervals, so on a healthy daemon this should not happen — look for `refused the update of limit` in the log, or for `condor_master` killing and restarting the daemon. A limit that lapses is reinstalled on the next cycle, so the symptom is intermittent enforcement rather than none.
 
 **Limits exist but nothing is throttled.**
-A rule with `rate=0` counts without blocking, by design — `pelican-man -limits` shows those as `monitor only`. Otherwise check the `SKIPPED` column: if it is 0 and `LAST HIT` is `never`, the rule's expression is not matching the jobs you expect. The expression is printed alongside it.
+A rule with `rate=0` counts without blocking, by design — `pelican-man -limits` shows those as `monitor only`. Otherwise check the `ALLOWED` and `SKIPPED` columns: if both are 0, the rule's expression is not matching the jobs you expect. The expression is printed alongside it.
 
 ---
 
