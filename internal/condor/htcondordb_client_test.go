@@ -199,11 +199,9 @@ func TestMirrorDefaultsToTheRightTables(t *testing.T) {
 	}
 }
 
-// TestMirrorSkipsAlreadySeenEpochs covers the filter that makes the read
-// incremental. The constraint's ClusterId bound is deliberately coarse -- it
-// admits every proc of the last-seen cluster -- so without this the daemon would
-// reprocess part of its own history on every poll and double-count the
-// transfers in it.
+// TestMirrorSkipsAlreadySeenEpochs covers the filter on query reads. The
+// constraint's ClusterId bound admits every proc of the last-seen cluster, so
+// without it a query read would hand all of them back on every poll.
 func TestMirrorSkipsAlreadySeenEpochs(t *testing.T) {
 	m := newTestMirror(t, &stubClient{})
 	seen := map[state.EpochID]bool{}
@@ -231,7 +229,7 @@ func TestMirrorSkipsAlreadySeenEpochs(t *testing.T) {
 		row(42, 3, 1), // exactly the cursor: seen
 		row(42, 4, 0), // later proc in the same cluster: new
 		row(43, 0, 0), // later cluster: new
-	}, since)
+	}, since, true)
 	if err != nil {
 		t.Fatalf("decodeRows: %v", err)
 	}
@@ -254,7 +252,7 @@ func TestMirrorSkipsAlreadySeenEpochs(t *testing.T) {
 // the schedd; skipping the row would quietly lose history instead.
 func TestMirrorReportsAnUnparsableRow(t *testing.T) {
 	m := newTestMirror(t, &stubClient{})
-	if _, _, err := m.decodeRows([]string{"[ClusterId = = =]"}, state.EpochID{}); err == nil {
+	if _, _, err := m.decodeRows([]string{"[ClusterId = = =]"}, state.EpochID{}, true); err == nil {
 		t.Error("decodeRows accepted a row that is not a ClassAd")
 	}
 }
@@ -388,7 +386,7 @@ func TestTransferDecodeSkipsSeenEpochsAndFlattens(t *testing.T) {
 		row(42, 3, 1), // exactly the cursor: already counted
 		row(42, 4, 0), // new
 		row(43, 0, 0), // new
-	}, since)
+	}, since, true)
 	if err != nil {
 		t.Fatalf("decodeTransferRows: %v", err)
 	}
@@ -541,7 +539,7 @@ func TestMirrorDecodesWhatARealServerSends(t *testing.T) {
 		return &JobEpochRecord{User: owner}, epochFromAd(ad)
 	}
 
-	records, newest, err := m.decodeRows(rows, state.EpochID{})
+	records, newest, err := m.decodeRows(rows, state.EpochID{}, true)
 	if err != nil {
 		t.Fatalf("decodeRows on a real server's output: %v", err)
 	}
