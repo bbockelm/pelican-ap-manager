@@ -204,7 +204,7 @@ func (s *Service) buildSandboxValidationAds() []map[string]any {
 		"MyType":                           "PelicanSandboxValidation",
 		"UpdateSequenceNumber":             s.getNextSequence(name),
 		"DaemonStartTime":                  s.startTime.Unix(),
-		"ScheddName":                       s.scheddName,
+		"ScheddName":                       s.advertisedSchedd(),
 		"ValidationMode":                   string(st.Mode),
 		"ValidationProbe":                  cfg.Probe,
 		"ValidationRequestRate":            cfg.RequestRate,
@@ -298,7 +298,7 @@ func stateAttrSuffix(s sandboxcheck.State) string {
 }
 
 func (s *Service) sandboxValidationAdName() string {
-	schedd := s.scheddName
+	schedd := s.advertisedSchedd()
 	if schedd == "" {
 		schedd = "local"
 	}

@@ -504,8 +504,8 @@ func (c *Config) EnvMap() map[string]string {
 }
 
 // CollectorAndSchedd returns the collector pelican-man advertises to and the
-// schedd name it publishes its ads under (ScheddName), as LoadFrom derives
-// them. pelican-web uses it to find those ads.
+// configured schedd name, as LoadFrom derives them. The schedd name is empty
+// when none is configured; AdvertisedSchedd is the name the ads carry.
 func CollectorAndSchedd(condorCfg *condorconfig.Config) (collector, schedd string) {
 	collector, schedd = defaultCollectorHost, defaultScheddName
 	if v := firstStringMacro(condorCfg, macroCollectorHost, macroCollectorHostLegacy); v != "" {
@@ -525,6 +525,24 @@ func CollectorAndSchedd(condorCfg *condorconfig.Config) (collector, schedd strin
 		schedd = v
 	}
 	return collector, schedd
+}
+
+// AdvertisedSchedd is the ScheddName pelican-man's ads carry, and pelican-web
+// selects them by: the configured schedd name, else FULL_HOSTNAME, which is
+// the Name a schedd with no SCHEDD_NAME advertises, else the OS hostname.
+func AdvertisedSchedd(condorCfg *condorconfig.Config) string {
+	if condorCfg != nil {
+		if v := strings.TrimSpace(firstStringMacro(condorCfg, macroScheddName, macroScheddNameLegacy)); v != "" {
+			return v
+		}
+		if v := strings.TrimSpace(firstStringMacro(condorCfg, "FULL_HOSTNAME")); v != "" {
+			return v
+		}
+	}
+	if h, err := os.Hostname(); err == nil {
+		return h
+	}
+	return ""
 }
 
 func parseDurationMacro(cfg *condorconfig.Config, names ...string) (time.Duration, error) {

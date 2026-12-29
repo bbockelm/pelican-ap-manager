@@ -51,21 +51,24 @@ type Service struct {
 	advertiseInterval time.Duration
 	infoPath          string
 	scheddName        string
-	siteAttribute     string
-	epochLookback     time.Duration
-	tracker           *stats.Tracker
-	jobs              *jobqueue.Mirror
-	jobMirrorPath     string
-	director          *director.Client
-	statsWindow       time.Duration
-	logger            *htcondorlogging.Logger
-	oneshoot          bool
-	startTime         time.Time
-	controlCfg        control.Config
-	limitMgr          *limitManager
-	schedd            *htcondor.Schedd
-	adSequence        map[string]int // tracks UpdateSequenceNumber per ad Name
-	outlierFile       *os.File       // file for logging transfer outliers
+	// adSchedd names the schedd in advertised ads: scheddName, or the host
+	// the schedd runs on when no name is configured. See SetAdvertisedSchedd.
+	adSchedd      string
+	siteAttribute string
+	epochLookback time.Duration
+	tracker       *stats.Tracker
+	jobs          *jobqueue.Mirror
+	jobMirrorPath string
+	director      *director.Client
+	statsWindow   time.Duration
+	logger        *htcondorlogging.Logger
+	oneshoot      bool
+	startTime     time.Time
+	controlCfg    control.Config
+	limitMgr      *limitManager
+	schedd        *htcondor.Schedd
+	adSequence    map[string]int // tracks UpdateSequenceNumber per ad Name
+	outlierFile   *os.File       // file for logging transfer outliers
 
 	// sandbox validates idle jobs' Pelican inputs; nil when disabled. Guarded
 	// by ruleMu.
@@ -1139,7 +1142,7 @@ func (s *Service) buildSummaryAds() []map[string]any {
 				"DaemonStartTime":      daemonStart.Unix(),
 				"Summary":              summaryVal,
 				"SummaryID":            summaryID,
-				"ScheddName":           s.scheddName,
+				"ScheddName":           s.advertisedSchedd(),
 				"User":                 key.User,
 				"Endpoint":             key.Endpoint,
 				"Site":                 key.Site,
@@ -1207,7 +1210,7 @@ func (s *Service) buildSummaryAds() []map[string]any {
 				"MyType":                "PelicanSandbox",
 				"UpdateSequenceNumber":  s.getNextSequence(name),
 				"DaemonStartTime":       daemonStart.Unix(),
-				"ScheddName":            s.scheddName,
+				"ScheddName":            s.advertisedSchedd(),
 				"SandboxName":           sb.Name,
 				"SandboxSize":           sb.SizeBytes,
 				"ObjectCount":           len(sb.Paths),
@@ -1384,7 +1387,7 @@ func (s *Service) buildLimitAds() []map[string]any {
 			"MyType":                "PelicanLimit",
 			"UpdateSequenceNumber":  s.getNextSequence(s.limitAdName(pair.User, pair.Site)),
 			"DaemonStartTime":       daemonStart.Unix(),
-			"ScheddName":            s.scheddName,
+			"ScheddName":            s.advertisedSchedd(),
 			"User":                  pair.User,
 			"Site":                  pair.Site,
 			"LastHeardFrom":         updated.Unix(),
@@ -1915,7 +1918,7 @@ func (s *Service) writeInfoAds(ads []map[string]any) error {
 }
 
 func (s *Service) summaryAdName(key state.SummaryKey, id, federationPrefix string) string {
-	schedd := sanitizeLabel(s.scheddName)
+	schedd := sanitizeLabel(s.advertisedSchedd())
 	site := sanitizeLabel(key.Site)
 	endpoint := sanitizeLabel(key.Endpoint)
 	user := sanitizeLabel(key.User)
@@ -1940,7 +1943,7 @@ func shortSummaryID(rawKey string) string {
 
 // sandboxAdName emits a predictable name for the sandbox ad.
 func (s *Service) sandboxAdName(sandbox string) string {
-	schedd := sanitizeLabel(s.scheddName)
+	schedd := sanitizeLabel(s.advertisedSchedd())
 	if schedd == "" {
 		schedd = "unknown"
 	}
@@ -1949,7 +1952,7 @@ func (s *Service) sandboxAdName(sandbox string) string {
 
 // pairAdName returns a stable ad name for a (source,destination) pair.
 func (s *Service) pairAdName(source, destination string) string {
-	schedd := sanitizeLabel(s.scheddName)
+	schedd := sanitizeLabel(s.advertisedSchedd())
 	if schedd == "" {
 		schedd = "unknown"
 	}
@@ -1958,7 +1961,7 @@ func (s *Service) pairAdName(source, destination string) string {
 
 // limitAdName returns a stable ad name for a (user,site) limit.
 func (s *Service) limitAdName(user, site string) string {
-	schedd := sanitizeLabel(s.scheddName)
+	schedd := sanitizeLabel(s.advertisedSchedd())
 	if schedd == "" {
 		schedd = "unknown"
 	}
@@ -2232,7 +2235,7 @@ func (s *Service) buildStaticLimitAds() []map[string]any {
 			"MyType":               "PelicanLimit",
 			"UpdateSequenceNumber": s.getNextSequence(name),
 			"DaemonStartTime":      s.startTime.Unix(),
-			"ScheddName":           s.scheddName,
+			"ScheddName":           s.advertisedSchedd(),
 			"LastHeardFrom":        now.Unix(),
 
 			// What this limit is, and where it came from.
@@ -2292,7 +2295,7 @@ func (s *Service) buildStaticLimitAds() []map[string]any {
 // staticLimitAdName names a static rule's ad. Keyed by rule name rather than by
 // (user, site), because a static rule need not have both -- or either.
 func (s *Service) staticLimitAdName(rule string) string {
-	schedd := sanitizeLabel(s.scheddName)
+	schedd := sanitizeLabel(s.advertisedSchedd())
 	if schedd == "" {
 		schedd = "unknown"
 	}
