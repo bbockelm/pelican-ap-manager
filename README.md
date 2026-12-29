@@ -21,6 +21,8 @@ dnf install ./pelican-ap-manager-<version>-1.x86_64.rpm
 
 It installs `pelican-man` and `pelican-web` in `/usr/sbin` and the configuration in `/etc/condor/config.d/99-pelican-manager.conf`. That file starts nothing: uncomment its `DAEMON_LIST` and `DC_DAEMON_LIST` lines, then run `condor_reconfig; condor_restart -daemon MASTER`.
 
+`config.d` is read before `LOCAL_CONFIG_FILE`, so a `DAEMON_LIST` set there replaces the one in the drop-in. Check with `condor_config_val -v DAEMON_LIST`. If it comes from another file, put the `DAEMON_LIST`, `DC_DAEMON_LIST`, `PELICAN_MANAGER` and `PELICAN_WEB` lines in that file instead. Keep them together: if `DAEMON_LIST` names `PELICAN_MANAGER` and no file defines `PELICAN_MANAGER`, `condor_master` exits. The same happens if a configuration-management tool deletes the drop-in, as some do with files in `config.d` that they do not manage.
+
 ### Tarball
 
 Download the archive for your platform from the [releases page](https://github.com/bbockelm/pelican-ap-manager/releases) and unpack it over `/usr`:
