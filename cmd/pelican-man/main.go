@@ -410,6 +410,7 @@ func buildService(cfg *config.Config, log *htcondorlogging.Logger, oneshot bool)
 		director.New(cfg.DirectorCacheTTL), log, cfg.InfoPath, cfg.ScheddName, cfg.SiteAttribute, oneshot)
 	svc.SetStateStore(stateStore, stateDesc)
 	svc.SetVersion(version)
+	svc.SetAdvertisedSchedd(config.AdvertisedSchedd(cfg.HTCondorConfig()))
 	svc.SetSandboxChecker(daemon.NewSandboxChecker(cfg.SandboxValidation, condorClient, log), cfg.SandboxValidation)
 	return svc, nil
 }

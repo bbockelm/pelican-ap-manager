@@ -149,7 +149,7 @@ One ad per schedd summarizing input validation.
 |-----------|------|-------------|
 | `MyType` | String | Always `"PelicanSandboxValidation"` |
 | `Name` | String | `pelican-sandbox-validation@<schedd>` |
-| `ScheddName` | String | Schedd the daemon manages |
+| `ScheddName` | String | Schedd the daemon manages: `PELICAN_MANAGER_SCHEDD_NAME`, else `SCHEDD_NAME`, else `FULL_HOSTNAME` |
 | `DaemonStartTime` | Integer | Unix time the daemon started |
 | `ValidationMode` | String | `off`, `observing` or `enforcing` |
 | `ValidationEnforceUsers` | String | `PELICAN_MANAGER_SANDBOX_VALIDATION_ENFORCE_USERS`, comma separated: the only owners whose jobs enforcing mode holds. Absent when unset (every owner) |
@@ -193,7 +193,7 @@ One ad per schedd counting the shadow hook API's work. Counters are since daemon
 |-----------|------|-------------|
 | `MyType` | String | Always `"PelicanShadowHook"` |
 | `Name` | String | `pelican-shadow-hook@<schedd>` |
-| `ScheddName` | String | Schedd the daemon manages |
+| `ScheddName` | String | Schedd the daemon manages: `PELICAN_MANAGER_SCHEDD_NAME`, else `SCHEDD_NAME`, else `FULL_HOSTNAME` |
 | `DaemonStartTime` | Integer | Unix time the daemon started |
 | `HookRequestRate` | Float | Configured outbound requests per second |
 | `HookTimeBudget` | Integer | Configured seconds per hook request |
@@ -236,7 +236,7 @@ One ad per schedd describing the daemon itself, published every advertise cycle.
 |-----------|------|-------------|
 | `MyType` | String | Always `"PelicanManager"` |
 | `Name` | String | `pelican-man@<schedd>` |
-| `ScheddName` | String | Schedd the daemon manages |
+| `ScheddName` | String | Schedd the daemon manages: `PELICAN_MANAGER_SCHEDD_NAME`, else `SCHEDD_NAME`, else `FULL_HOSTNAME` |
 | `DaemonStartTime` | Integer | Unix time the daemon started |
 | `PelicanManagerVersion` | String | The daemon's version |
 | `LastAdvertiseTime` | Integer | Unix time this ad was built |

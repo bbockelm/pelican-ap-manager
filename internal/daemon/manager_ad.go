@@ -13,10 +13,27 @@ func (s *Service) SetVersion(v string) {
 	s.version = v
 }
 
+// SetAdvertisedSchedd sets the schedd name the daemon's ads carry in their
+// Name and ScheddName (config.AdvertisedSchedd). Call it before Run. Limit
+// tags are unaffected.
+func (s *Service) SetAdvertisedSchedd(name string) {
+	if name != "" {
+		s.adSchedd = name
+	}
+}
+
+// advertisedSchedd is the schedd name the ads carry.
+func (s *Service) advertisedSchedd() string {
+	if s.adSchedd != "" {
+		return s.adSchedd
+	}
+	return s.scheddName
+}
+
 // buildManagerAd returns the PelicanManager ad: the daemon itself, and what
 // each of its features is set to do.
 func (s *Service) buildManagerAd(now time.Time) map[string]any {
-	schedd := s.scheddName
+	schedd := s.advertisedSchedd()
 	if schedd == "" {
 		schedd = "local"
 	}
@@ -39,7 +56,7 @@ func (s *Service) buildManagerAd(now time.Time) map[string]any {
 		"MyType":                "PelicanManager",
 		"UpdateSequenceNumber":  s.getNextSequence(name),
 		"DaemonStartTime":       s.startTime.Unix(),
-		"ScheddName":            s.scheddName,
+		"ScheddName":            s.advertisedSchedd(),
 		"PelicanManagerVersion": version,
 		"LastAdvertiseTime":     now.Unix(),
 		"AdvertiseInterval":     int64(s.advertiseInterval.Seconds()),

@@ -69,7 +69,7 @@ Published only on ads with `Origin = "static"`.
 
 ### ScheddName
 - **Type**: String
-- **Description**: Name of the HTCondor schedd this daemon is monitoring
+- **Description**: Name of the HTCondor schedd this daemon is monitoring: `PELICAN_MANAGER_SCHEDD_NAME`, else `SCHEDD_NAME`, else `FULL_HOSTNAME`
 - **Example**: `"ap40.uw.osg-htc.org"`
 
 ### User

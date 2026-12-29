@@ -48,7 +48,8 @@ func LoadConfig(condorCfg *condorconfig.Config) (*ServerConfig, error) {
 
 	// Where pelican-man's ads are, for the status page: the same collector
 	// and schedd name pelican-man itself uses.
-	cfg.CollectorHost, cfg.ScheddName = pelicanconfig.CollectorAndSchedd(condorCfg)
+	cfg.CollectorHost, _ = pelicanconfig.CollectorAndSchedd(condorCfg)
+	cfg.ScheddName = pelicanconfig.AdvertisedSchedd(condorCfg)
 
 	if v := macroValue(condorCfg, macroListenAddress); v != "" {
 		cfg.ListenAddress = v

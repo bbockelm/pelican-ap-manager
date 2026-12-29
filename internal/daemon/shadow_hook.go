@@ -125,7 +125,7 @@ func (s *Service) buildShadowHookAds() []map[string]any {
 	}
 	st := prep.Stats()
 	cfg := prep.Config()
-	schedd := s.scheddName
+	schedd := s.advertisedSchedd()
 	if schedd == "" {
 		schedd = "local"
 	}
@@ -135,7 +135,7 @@ func (s *Service) buildShadowHookAds() []map[string]any {
 		"MyType":                     "PelicanShadowHook",
 		"UpdateSequenceNumber":       s.getNextSequence(name),
 		"DaemonStartTime":            s.startTime.Unix(),
-		"ScheddName":                 s.scheddName,
+		"ScheddName":                 s.advertisedSchedd(),
 		"HookRequestRate":            cfg.RequestRate,
 		"HookTimeBudget":             int64(cfg.Budget.Seconds()),
 		"HookRequestsTotal":          st.Requests,
