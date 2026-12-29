@@ -261,6 +261,9 @@ func (m *limitManager) adopt(ctx context.Context) error {
 			rateCount:   limitInfo.RateCount,
 			rateWindow:  window,
 			expression:  limitInfo.Expression,
+			// Start from the schedd's count so that skips from before this
+			// daemon started are not taken for new ones on the first refresh.
+			jobsSkipped: limitInfo.JobsSkipped,
 		}
 		if limitInfo.ExpiresAt > 0 {
 			state.grantedExpiry = time.Unix(limitInfo.ExpiresAt, 0)
@@ -819,6 +822,7 @@ func (m *limitManager) refreshLimitStats(ctx context.Context) error {
 			}
 			limit.jobsAllowed = limitInfo.JobsAllowed
 			limit.matchesIgnored = limitInfo.MatchesIgnored
+			skippedSince := limitInfo.JobsSkipped > limit.jobsSkipped
 			limit.jobsSkipped = limitInfo.JobsSkipped
 			if limitInfo.Expression != "" {
 				limit.expression = limitInfo.Expression
@@ -827,16 +831,27 @@ func (m *limitManager) refreshLimitStats(ctx context.Context) error {
 				m.noteGrant(limit, time.Unix(limitInfo.ExpiresAt, 0))
 			}
 
+			// A limit holds a job back in two ways the schedd counts
+			// separately. JobsSkipped grows each time the limit blocks a job;
+			// LastIgnored is set only when a negotiator match is discarded
+			// because of it. Once its jobs are blocked the schedd mostly stops
+			// asking for matches for them, so LastIgnored stops moving while
+			// JobsSkipped keeps growing. The schedd records no time for a skip,
+			// so a skip count that grew since the last refresh is a hit now.
+			newLastHit := time.Time{}
 			if limitInfo.LastIgnored > 0 {
-				newLastHit := time.Unix(limitInfo.LastIgnored, 0)
-				if newLastHit.After(limit.lastHit) {
-					limit.lastHit = newLastHit
-					limit.hitCount++
-					m.logger.Infof(htcondorlogging.DestinationGeneral,
-						"limit %s (%s) was hit at %v (allowed=%d skipped=%d ignored=%d users=%q)",
-						limit.uuid, key, limit.lastHit, limit.jobsAllowed, limit.jobsSkipped,
-						limit.matchesIgnored, limitInfo.IgnoredUsers)
-				}
+				newLastHit = time.Unix(limitInfo.LastIgnored, 0)
+			}
+			if skippedSince {
+				newLastHit = time.Now()
+			}
+			if newLastHit.After(limit.lastHit) {
+				limit.lastHit = newLastHit
+				limit.hitCount++
+				m.logger.Infof(htcondorlogging.DestinationGeneral,
+					"limit %s (%s) was hit at %v (allowed=%d skipped=%d ignored=%d users=%q)",
+					limit.uuid, key, limit.lastHit, limit.jobsAllowed, limit.jobsSkipped,
+					limit.matchesIgnored, limitInfo.IgnoredUsers)
 			}
 			m.activeLimits[key] = limit
 		}

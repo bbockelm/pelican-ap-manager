@@ -3,8 +3,10 @@ package daemon
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bbockelm/pelican-ap-manager/internal/ratelimit"
+	htcondor "github.com/htcondor/golang-htcondor"
 )
 
 // TestInstalledStatsDistinguishNotMatchingFromNotThrottling is the operator's
@@ -108,5 +110,85 @@ func TestInstalledStatsReportTheScheddNotTheIntent(t *testing.T) {
 	}
 	if st := m.installedStats(); st.Installed != 0 {
 		t.Errorf("Installed = %d after the schedd dropped the limit, want 0", st.Installed)
+	}
+}
+
+// TestLastHitFollowsSkipsWhenNoMatchIsIgnored: once a limit's jobs are held
+// back, the schedd mostly stops asking the negotiator for matches for them, so
+// LastIgnored stops moving while JobsSkipped keeps growing. The last hit must
+// follow the skips, or a limit that is still holding jobs back looks idle and
+// a dynamic rule is retired while it throttles.
+func TestLastHitFollowsSkipsWhenNoMatchIsIgnored(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeSchedd()
+	m := newTestLimitManager(t, f)
+	rule := testRule(1)
+	if err := m.reconcile(ctx, []ratelimit.Rule{rule}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	var lim *htcondor.StartupLimit
+	for _, l := range f.installed {
+		lim = l
+	}
+	ignoredAt := time.Now().Add(-time.Hour).Truncate(time.Second)
+	lim.JobsSkipped = 4
+	lim.MatchesIgnored = 1
+	lim.LastIgnored = ignoredAt.Unix()
+	if err := m.refreshLimitStats(ctx); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	first, _ := m.lastHitOf(rule.LimitName())
+
+	// Skips keep coming; no match is ignored.
+	lim.JobsSkipped = 9
+	before := time.Now()
+	if err := m.refreshLimitStats(ctx); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	hit, ok := m.lastHitOf(rule.LimitName())
+	if !ok {
+		t.Fatal("limit not tracked")
+	}
+	if hit.Before(before) {
+		t.Errorf("last hit = %v, want at or after %v: skips grew from 4 to 9 (LastIgnored is still %v)",
+			hit, before, ignoredAt)
+	}
+
+	// Nothing new: the last hit stays put.
+	if err := m.refreshLimitStats(ctx); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if again, _ := m.lastHitOf(rule.LimitName()); !again.Equal(hit) {
+		t.Errorf("last hit moved from %v to %v with no new skip", hit, again)
+	}
+	if !first.After(ignoredAt) {
+		t.Errorf("first refresh: last hit = %v, want the skips (0 -> 4) to count, not LastIgnored %v", first, ignoredAt)
+	}
+}
+
+// TestAdoptedSkipsAreNotNewHits: after a restart the daemon adopts a limit
+// with skips counted before it started. Those are not hits now; only the
+// schedd's LastIgnored says anything about when they happened.
+func TestAdoptedSkipsAreNotNewHits(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeSchedd()
+	rule := testRule(1)
+	ignoredAt := time.Now().Add(-time.Hour).Truncate(time.Second)
+	f.installed["old"] = &htcondor.StartupLimit{
+		UUID: "old", Tag: "test-schedd", Name: rule.LimitName(),
+		Expression: rule.ClassAdExpression("GLIDEIN_Site"),
+		RateCount:  1, RateWindow: 60,
+		ExpiresAt:   time.Now().Add(time.Hour).Unix(),
+		JobsSkipped: 50, MatchesIgnored: 3, LastIgnored: ignoredAt.Unix(),
+	}
+	m := newTestLimitManager(t, f)
+	if err := m.adopt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.refreshLimitStats(ctx); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if hit, _ := m.lastHitOf(rule.LimitName()); !hit.Equal(ignoredAt) {
+		t.Errorf("last hit = %v after adopting a limit with 50 old skips, want LastIgnored %v", hit, ignoredAt)
 	}
 }

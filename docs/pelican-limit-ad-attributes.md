@@ -41,9 +41,9 @@ Published only on ads with `Origin = "static"`.
 | `StaticLimitLeaseGranted` | Integer (seconds) | The lease the schedd granted on the last write; absent until known. |
 | `StaticLimitLeaseWarning` | String | Set when the schedd granted a shorter lease than requested, e.g. `schedd granted 5m0s leases, requested 6h0m0s; set STARTUP_LIMIT_MAX_EXPIRATION for the schedd`. Renewal follows the granted lease. |
 | `StaticLimitUUID` | String | The schedd's identifier for the installed limit; absent when it is not installed. |
-| `StaticLimitHitCount` | Integer | Jobs this limit has matched. |
+| `StaticLimitHitCount` | Integer | How many times pelican-man has found the limit holding jobs back since it last looked (once a cycle). |
 | `StaticLimitJobsSkipped` | Integer | Jobs this limit has held back. |
-| `StaticLimitLastHit` | Integer (Unix timestamp) | When it last held a job back; absent if never. |
+| `StaticLimitLastHit` | Integer (Unix timestamp) | When pelican-man last saw the limit hold a job back: the cycle in which `StaticLimitJobsSkipped` grew, or the schedd's last discarded match, whichever is later. Before either, when the limit was installed or adopted. |
 | `StaticLimitExpression` | String | The match expression as the schedd reports it, with `MY` the job and `TARGET` the matched machine. |
 | `StaticLimitWarning` | String | Why the rule's `site=` selector matches no machine the collector knows, e.g. `no machine ad defines GLIDEIN_ResourceName` or `no machine ad has GLIDEIN_ResourceName = "UCSD"`; absent when it does. Checked every 10 minutes and when the rule set changes. |
 
