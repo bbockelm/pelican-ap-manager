@@ -203,10 +203,13 @@ func TestArchiveRowsQueriesUnlessTheTailIsComplete(t *testing.T) {
 		m.transferWatch.append(`[ ClusterId = 1 ]`) // buffered, but not trusted yet
 
 		m.mu.Lock()
-		rows, err := m.archiveRows(context.Background(), m.transferWatch, m.transferTable, "true")
+		rows, tailed, err := m.archiveRows(context.Background(), m.transferWatch, m.transferTable, "true")
 		m.mu.Unlock()
 		if err != nil {
 			t.Fatalf("archiveRows: %v", err)
+		}
+		if tailed {
+			t.Error("query rows reported as tailed")
 		}
 		if *queries != 1 {
 			t.Errorf("%d queries with an untrusted tail, want 1", *queries)
@@ -224,10 +227,13 @@ func TestArchiveRowsQueriesUnlessTheTailIsComplete(t *testing.T) {
 
 		w.append(`[ ClusterId = 2 ]`)
 		m.mu.Lock()
-		rows, err := m.archiveRows(context.Background(), w, m.transferTable, "true")
+		rows, tailed, err := m.archiveRows(context.Background(), w, m.transferTable, "true")
 		m.mu.Unlock()
 		if err != nil {
 			t.Fatalf("archiveRows: %v", err)
+		}
+		if !tailed {
+			t.Error("tail rows not reported as tailed")
 		}
 		if *queries != 0 {
 			t.Errorf("%d queries with a complete tail, want 0 -- the tail bought nothing", *queries)
@@ -255,7 +261,7 @@ func TestArchiveRowsQueriesUnlessTheTailIsComplete(t *testing.T) {
 			return nil, nil
 		}
 		m.mu.Lock()
-		_, err = m.archiveRows(context.Background(), m.transferWatch, m.transferTable, "true")
+		_, _, err = m.archiveRows(context.Background(), m.transferWatch, m.transferTable, "true")
 		m.mu.Unlock()
 		if err != nil {
 			t.Fatalf("archiveRows: %v", err)

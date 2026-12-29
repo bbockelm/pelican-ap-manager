@@ -237,20 +237,17 @@ func (m *mirrorClient) fetchTransfersFromMirror(ctx context.Context, since state
 		return nil, since, fmt.Errorf("condor: no ad converter for the mirrored transfer history")
 	}
 
-	rows, err := m.archiveRows(ctx, m.transferWatch, m.transferTable, transferConstraint(cutoff, since))
+	rows, tailed, err := m.archiveRows(ctx, m.transferWatch, m.transferTable, transferConstraint(cutoff, since))
 	if err != nil {
 		return nil, since, err
 	}
-	return m.decodeTransferRows(rows, since)
+	return m.decodeTransferRows(rows, since, !tailed)
 }
 
-// decodeTransferRows turns the archive's rows into transfer records, dropping
-// anything already counted and reporting the newest epoch seen.
-//
-// As with decodeRows, the ClusterId bound in the constraint is coarse, so this
-// exact filter is what actually makes the read incremental -- and here a replay
-// would double-count bytes, not merely repeat work.
-func (m *mirrorClient) decodeTransferRows(rows []string, since state.EpochID) ([]TransferRecord, state.EpochID, error) {
+// decodeTransferRows turns the archive's rows into transfer records and
+// reports the newest epoch seen. With filter, it drops rows at or before since,
+// as decodeRows does.
+func (m *mirrorClient) decodeTransferRows(rows []string, since state.EpochID, filter bool) ([]TransferRecord, state.EpochID, error) {
 	var (
 		records []TransferRecord
 		newest  = since
@@ -262,7 +259,7 @@ func (m *mirrorClient) decodeTransferRows(rows []string, since state.EpochID) ([
 		}
 
 		id := epochFromAd(ad)
-		if !since.IsZero() && !id.After(since) {
+		if filter && !since.IsZero() && !id.After(since) {
 			continue
 		}
 		if id.After(newest) {
@@ -423,11 +420,11 @@ func (m *mirrorClient) fetchFromMirror(ctx context.Context, since state.EpochID,
 		return nil, since, fmt.Errorf("condor: no ad converter for the mirrored history")
 	}
 
-	rows, err := m.archiveRows(ctx, m.jobWatch, m.jobTable, jobHistoryConstraint(cutoff, since))
+	rows, tailed, err := m.archiveRows(ctx, m.jobWatch, m.jobTable, jobHistoryConstraint(cutoff, since))
 	if err != nil {
 		return nil, since, err
 	}
-	return m.decodeRows(rows, since)
+	return m.decodeRows(rows, since, !tailed)
 }
 
 // queryLocked runs one archive query, dropping the session on failure so the
@@ -442,11 +439,15 @@ func (m *mirrorClient) fetchFromMirror(ctx context.Context, since state.EpochID,
 // cursor-based and so covers whatever the gap swallowed. A watch that
 // misbehaves therefore costs a query, not a missing record.
 //
+// tailed reports that the rows came from the tail: exactly the rows written
+// since the previous read, in write order, so none of them has been read
+// before and none is missing.
+//
 // Called with m.mu held, as the query path is.
-func (m *mirrorClient) archiveRows(ctx context.Context, w *archiveWatcher, table, constraint string) ([]string, error) {
+func (m *mirrorClient) archiveRows(ctx context.Context, w *archiveWatcher, table, constraint string) (rows []string, tailed bool, err error) {
 	rows, complete := w.drain()
 	if complete {
-		return rows, nil
+		return rows, true, nil
 	}
 	// Start (or restart) the tail for next time. Doing it here rather than at
 	// construction means a daemon that never reads the mirror never opens a
@@ -461,7 +462,8 @@ func (m *mirrorClient) archiveRows(ctx context.Context, w *archiveWatcher, table
 			})
 		}
 	}
-	return m.query(ctx, table, constraint)
+	rows, err = m.query(ctx, table, constraint)
+	return rows, false, err
 }
 
 func (m *mirrorClient) queryLocked(ctx context.Context, table, constraint string) ([]string, error) {
@@ -495,14 +497,20 @@ func (m *mirrorClient) queryLocked(ctx context.Context, table, constraint string
 	return rows, nil
 }
 
-// decodeRows turns the archive's rows into records, dropping anything already
-// accounted for and reporting the newest epoch seen.
+// decodeRows turns the archive's rows into records and reports the newest
+// epoch seen.
 //
-// The ClusterId bound in the constraint is coarse -- it admits every proc and
-// run instance of the last-seen cluster, including ones already processed -- so
-// this second, exact filter is what actually makes the read incremental. The
-// schedd path gets the same guarantee from iterating backwards and stopping.
-func (m *mirrorClient) decodeRows(rows []string, since state.EpochID) ([]JobEpochRecord, state.EpochID, error) {
+// With filter, it drops rows at or before since. A query's ClusterId bound
+// admits every proc and run instance of the last-seen cluster, so the filter
+// keeps a query read from handing them all back on every poll. Rows from the
+// tail are passed with filter off: they are new by construction, and a job of
+// an older cluster that finished after a newer one has an ID below since, so
+// the filter would drop it. The service counts each record once whatever it is
+// given (State.ApplyOnce).
+//
+// A query read after a gap in the tail still misses those late rows of older
+// clusters; the constraint never asks for them.
+func (m *mirrorClient) decodeRows(rows []string, since state.EpochID, filter bool) ([]JobEpochRecord, state.EpochID, error) {
 	var (
 		records []JobEpochRecord
 		newest  = since
@@ -516,7 +524,7 @@ func (m *mirrorClient) decodeRows(rows []string, since state.EpochID) ([]JobEpoc
 		}
 
 		id := epochFromAd(ad)
-		if !since.IsZero() && !id.After(since) {
+		if filter && !since.IsZero() && !id.After(since) {
 			continue
 		}
 		if id.After(newest) {
@@ -537,9 +545,9 @@ func (m *mirrorClient) decodeRows(rows []string, since state.EpochID) ([]JobEpoc
 // cutoff prunes whole segments. The ClusterId bound is what keeps a steady-state
 // poll cheap: without it every cycle would pull the whole lookback window --
 // hours of history, every 30 seconds -- only to discard nearly all of it
-// client-side. EpochID orders on (ClusterId, ProcId, RunInstanceID), so no ad
-// below the last-seen ClusterId can be new, which makes this bound exactly
-// equivalent to the filter it replaces rather than an approximation of it.
+// client-side. It does miss a run of an older cluster written after a newer
+// cluster's: clusters run concurrently, so write order is not ID order. Reads
+// from the tail are not bounded this way and get those rows (see decodeRows).
 func mirrorConstraint(cutoff time.Time, since state.EpochID) string {
 	var parts []string
 	if !cutoff.IsZero() {
