@@ -419,7 +419,7 @@ func (c *htcClient) FetchTransferEpochs(sinceEpoch state.EpochID, cutoff time.Ti
 }
 
 func (c *htcClient) FetchJobEpochs(sinceEpoch state.EpochID, cutoff time.Time) ([]JobEpochRecord, state.EpochID, error) {
-	sinceExpr := sinceExpr(cutoff, sinceEpoch)
+	sinceExpr := jobHistorySinceExpr(cutoff, sinceEpoch)
 	log.Printf("condor: fetch job epochs start since=%v cutoff=%v expr=%q", sinceEpoch, cutoff, sinceExpr)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -456,6 +456,7 @@ func (c *htcClient) FetchJobEpochs(sinceEpoch state.EpochID, cutoff time.Time) (
 	}
 
 	opts := &htcondor.HistoryQueryOptions{
+		Source:     htcondor.HistorySourceJobHistory,
 		Backwards:  true,
 		Limit:      5000,
 		ScanLimit:  10000,
@@ -510,6 +511,23 @@ func sinceExpr(cutoff time.Time, since state.EpochID) string {
 	}
 	if !since.IsZero() {
 		parts = append(parts, epochStopExpr(since))
+	}
+	return strings.Join(parts, " || ")
+}
+
+// jobHistorySinceExpr is sinceExpr for the schedd's job history, whose ads have
+// neither EpochWriteDate nor RunInstanceID: both are epoch-history attributes.
+// Tested on a job-history ad, sinceExpr's terms are undefined, never true, so a
+// read never stopped early and every poll scanned to its Limit. A job-history
+// ad's end time is EnteredCurrentStatus, and a job appears there once, so
+// ClusterId and ProcId identify the last ad read.
+func jobHistorySinceExpr(cutoff time.Time, since state.EpochID) string {
+	var parts []string
+	if !cutoff.IsZero() {
+		parts = append(parts, fmt.Sprintf("(EnteredCurrentStatus < %d)", cutoff.Unix()))
+	}
+	if !since.IsZero() {
+		parts = append(parts, fmt.Sprintf("(ClusterId == %d && ProcId == %d)", since.ClusterID, since.ProcID))
 	}
 	return strings.Join(parts, " || ")
 }

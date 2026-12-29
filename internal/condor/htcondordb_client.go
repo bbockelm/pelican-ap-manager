@@ -423,7 +423,7 @@ func (m *mirrorClient) fetchFromMirror(ctx context.Context, since state.EpochID,
 		return nil, since, fmt.Errorf("condor: no ad converter for the mirrored history")
 	}
 
-	rows, err := m.archiveRows(ctx, m.jobWatch, m.jobTable, mirrorConstraint(cutoff, since))
+	rows, err := m.archiveRows(ctx, m.jobWatch, m.jobTable, jobHistoryConstraint(cutoff, since))
 	if err != nil {
 		return nil, since, err
 	}
@@ -544,6 +544,24 @@ func mirrorConstraint(cutoff time.Time, since state.EpochID) string {
 	var parts []string
 	if !cutoff.IsZero() {
 		parts = append(parts, fmt.Sprintf("EpochWriteDate >= %d", cutoff.Unix()))
+	}
+	if !since.IsZero() {
+		parts = append(parts, fmt.Sprintf("ClusterId >= %d", since.ClusterID))
+	}
+	if len(parts) == 0 {
+		return "true"
+	}
+	return strings.Join(parts, " && ")
+}
+
+// jobHistoryConstraint is mirrorConstraint for the mirrored job history. Its
+// ads carry no EpochWriteDate, so mirrorConstraint's time bound is undefined
+// on every one of them and the read returned nothing; a job-history ad's end
+// time is EnteredCurrentStatus.
+func jobHistoryConstraint(cutoff time.Time, since state.EpochID) string {
+	var parts []string
+	if !cutoff.IsZero() {
+		parts = append(parts, fmt.Sprintf("EnteredCurrentStatus >= %d", cutoff.Unix()))
 	}
 	if !since.IsZero() {
 		parts = append(parts, fmt.Sprintf("ClusterId >= %d", since.ClusterID))
